@@ -20,6 +20,8 @@ import java.util.Locale;
  *   adb shell am broadcast -a castech.emvtxn.DEBUG_PREVIEW_RECEIPT --ez approved false --es code 76
  *   extras: sale (cents, 550) · tip (cents, 0; ignored when tips are off) · approved (true) · code ("00" / "76") · msg (host text)
  *           · register (false: a POS sale hides the tender block) · preset (false: true = no rounding)
+ *           · printing (RCPT-04, 6.2.21: false = stage the screen as receipt_printing=false would show it; the
+ *             flag stays until the next CasHUB apply or app start, debug builds only)
  * </pre>
  * Side effects are confined to the screen: the breakdown is set without the ATM-mode mirrors, so the
  * card page (the pager's neighbour) has nothing to auto-start and the reader stays off;
@@ -96,6 +98,10 @@ public final class DebugReceiptPreview {
         }
         GlobalPara.atmTransactionComplete = true;
         GlobalPara.atmPreview = true;
+        if (in.hasExtra("printing")) {
+            GlobalPara.atmReceiptPrinting = in.getBooleanExtra("printing", true);
+            Log.i(TAG, "preview: receipt_printing=" + GlobalPara.atmReceiptPrinting + " (until the next CasHUB apply or app start)");
+        }
         Log.i(TAG, "preview: " + (approved ? "APPROVED" : "DECLINED " + code) + " " + a + (register ? " (register)" : ""));
         activity.navigateToPage(GlobalDef.d_PAGE_RECEIPT);
     }

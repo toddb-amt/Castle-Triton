@@ -774,6 +774,7 @@ public class Fragment_page_admin_atm extends Fragment {
             castech.emvtxn.admin.AdminPinStore pinStore = getContext() != null ? new castech.emvtxn.admin.AdminPinStore(getContext()) : null;
             txvFeeConfig.setText(fee + "\nTips: " + (GlobalPara.atmTipsEnabled ? "on (" + GlobalPara.atmTipPresets.describe() + ")" : "off")
                     + "  ·  Swipe: " + (GlobalPara.atmSwipeEnabled ? "on" : "off")
+                    + "  ·  Receipt: " + (GlobalPara.atmReceiptPrinting ? "on" : "off")
                     + "\nMerchant Admin PIN: " + (pinStore != null && pinStore.isAdminConfigured() ? "from CasHUB" : "NOT pushed")
                     + "  ·  Super PIN: " + superPinLabel(pinStore));
         }

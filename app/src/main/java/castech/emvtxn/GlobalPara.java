@@ -133,6 +133,8 @@ public class GlobalPara
 	public static volatile TipPresets atmTipPresets = TipPresets.DEFAULT;
 	/** MSR-01 (6.2.14): CasHUB `swipe_enabled`, default ON. Off → every swipe is refused at the terminal. */
 	public static volatile boolean atmSwipeEnabled = true;
+	/** RCPT-04 (6.2.21): CasHUB `receipt_printing`, default ON. Off → no slip is printed after a transaction (the screen is the record; Reprint Receipt and the reports still print). */
+	public static volatile boolean atmReceiptPrinting = true;
 	public static double atmFlatFeeAmount = 3.00;
 	public static double atmPercentageFee = 0.0;
 

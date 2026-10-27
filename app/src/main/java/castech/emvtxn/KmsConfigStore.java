@@ -56,6 +56,7 @@ public final class KmsConfigStore {
                     "tips_enabled="   + GlobalPara.atmTipsEnabled        + "\n" +
                     "tip_presets="    + GlobalPara.atmTipPresets.toParam() + "\n" +
                     "swipe_enabled="  + GlobalPara.atmSwipeEnabled       + "\n" +
+                    "receipt_printing=" + GlobalPara.atmReceiptPrinting  + "\n" +
                     "flat_fee="       + GlobalPara.atmFlatFeeAmount      + "\n" +
                     "percentage_fee=" + GlobalPara.atmPercentageFee      + "\n" +
                     "min_amount="     + GlobalPara.atmMinAmount          + "\n" +
@@ -150,6 +151,7 @@ public final class KmsConfigStore {
                     case "tips_enabled":   GlobalPara.atmTipsEnabled = parseBool(k, v, GlobalPara.atmTipsEnabled); break;
                     case "tip_presets":    GlobalPara.atmTipPresets = tipPresets(k, v, GlobalPara.atmTipPresets); break;
                     case "swipe_enabled":  GlobalPara.atmSwipeEnabled = parseBool(k, v, GlobalPara.atmSwipeEnabled); break;
+                    case "receipt_printing": GlobalPara.atmReceiptPrinting = parseBool(k, v, GlobalPara.atmReceiptPrinting); break;
                     // Money values must be >= 0: AmountBreakdown refuses a negative fee loudly, so a
                     // negative value here would end every transaction (6.2.13 review I4). Keep the
                     // previous value and say so.
