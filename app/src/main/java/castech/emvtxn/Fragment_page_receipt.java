@@ -301,7 +301,15 @@ public class Fragment_page_receipt extends Fragment {
         // hold off while a reversal drain is actively running. The receipt
         // should reflect the final outcome (including reversal info) rather
         // than printing mid-flight and then surprising the customer.
-        if (!autoPrintTriggered && !GlobalPara.atmReversalInProgress && !GlobalPara.atmPreview) {
+        // RCPT-04 (6.2.21): receipt_printing=false — nothing is printed after a transaction and the
+        // Print button is hidden; the screen is the record. Reprint Receipt (ellipsis / Admin) and the
+        // reports still print on request, and the out-of-paper check is untouched.
+        if (btnPrintReceipt != null) {
+            btnPrintReceipt.setVisibility(GlobalPara.atmReceiptPrinting ? View.VISIBLE : View.GONE);
+        }
+        if (!GlobalPara.atmReceiptPrinting) {
+            Log.d(TAG, "Receipt printing is off (receipt_printing=false) - slip not printed");
+        } else if (!autoPrintTriggered && !GlobalPara.atmReversalInProgress && !GlobalPara.atmPreview) {
             autoPrintTriggered = true;
             // Use post() to ensure UI is fully laid out before kicking off the print
             if (view != null) {
@@ -427,22 +435,16 @@ public class Fragment_page_receipt extends Fragment {
     }
 
     private boolean isTransactionSuccessful() {
-        // Check transaction result
-        // 0x0002 = Approved, 0x0003 = Declined, 0x0004 = Approved (alternative code)
-        short result = GlobalPara.transactionResult;
-        boolean emvApproved = (result == 0x0002 || result == 0x0004);
-
-        // Also check host approval - "00" is approved, "10" is partial approval
-        // Note: atmHostCallSuccess should be true if onTransactionApproved callback was triggered
-        boolean hostApproved = GlobalPara.atmHostCallSuccess &&
-                               ("00".equals(GlobalPara.atmResponseCode) || "10".equals(GlobalPara.atmResponseCode));
-
-        Log.d(TAG, "isTransactionSuccessful: transactionResult=0x" + String.format("%04X", result) +
-              ", emvApproved=" + emvApproved +
-              ", atmHostCallSuccess=" + GlobalPara.atmHostCallSuccess +
-              ", atmResponseCode=[" + GlobalPara.atmResponseCode + "]" +
-              ", hostApproved=" + hostApproved);
-        return emvApproved || hostApproved;
+        // TAP-03 (6.2.21): approved means the HOST said so, the same rule as the journal row and the
+        // reprint (JournalOutcome). The EMV code used to count as well (0x0002 or 0x0004), so a tap
+        // the contactless kernel settled offline, which the processor never saw, printed
+        // STATUS: APPROVED with no auth code and no reference number.
+        boolean approved = castech.emvtxn.atm.JournalOutcome.fromGlobalPara().approved();
+        Log.d(TAG, "isTransactionSuccessful: " + approved
+              + " (atmHostCallSuccess=" + GlobalPara.atmHostCallSuccess
+              + ", atmResponseCode=[" + GlobalPara.atmResponseCode + "]"
+              + ", transactionResult=0x" + String.format("%04X", GlobalPara.transactionResult) + ")");
+        return approved;
     }
 
     private String getCardInfo() {

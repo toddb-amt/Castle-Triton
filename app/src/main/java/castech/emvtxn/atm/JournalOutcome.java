@@ -7,6 +7,9 @@ public final class JournalOutcome {
     public static final JournalOutcome CANCELLED = new JournalOutcome("WITHDRAWAL", "CANCELLED");
     JournalOutcome(String type, String result) { this.type = type; this.result = result; }
 
+    /** TAP-03: the one rule for "approved" on the slip, the screen and the row: the host said so. */
+    public boolean approved() { return "APPROVED".equals(result); }
+
     /** A cancel with no host answer, keeping the transaction's type (review #16). */
     public static JournalOutcome cancelled(boolean balanceInquiry) {
         return new JournalOutcome(balanceInquiry ? "BALANCE_INQUIRY" : "WITHDRAWAL", "CANCELLED");

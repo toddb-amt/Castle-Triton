@@ -4458,9 +4458,10 @@ public class MainActivity extends AppCompatActivity {
                         if (intRtn != 0xA0000001 && intRtn != 0x80000021 && intRtn != 0xA00000E9) {
                             // Set decline result so receipt page shows error
                             if (GlobalPara.atmMode) {
+                                // TAP-05 (6.2.21): the kernel's code for the journal, plain words for the customer
                                 GlobalPara.transactionResult = 0x0003; // Decline
-                                GlobalPara.atmResponseCode = String.format("%08X", intRtn);
-                                GlobalPara.atmResponseMessage = "Contactless read error - " + String.format("0x%08X", intRtn);
+                                GlobalPara.atmResponseCode = TapReadError.code(intRtn);
+                                GlobalPara.atmResponseMessage = TapReadError.reason(intRtn);
                                 GlobalPara.atmHostCallSuccess = false;
                             }
                             ui_ShowMsg("Transaction Error !\n");
@@ -4610,12 +4611,35 @@ public class MainActivity extends AppCompatActivity {
                             // Set decline result so receipt page shows error
                             if (GlobalPara.atmMode) {
                                 GlobalPara.transactionResult = 0x0003; // Decline
-                                GlobalPara.atmResponseCode = String.format("%08X", intRtn);
-                                GlobalPara.atmResponseMessage = "Card analysis error - " + String.format("0x%08X", intRtn);
+                                GlobalPara.atmResponseCode = TapReadError.code(intRtn);          // TAP-05
+                                GlobalPara.atmResponseMessage = TapReadError.reason(intRtn);
                                 GlobalPara.atmHostCallSuccess = false;
                             }
                             ui_ShowMsg("analyzeTransactionEx Error !");
                             break;
+                        }
+
+                        // TAP-03 (6.2.21): an ATM has no offline approval. The kernel's verdict decides
+                        // whether this tap goes to the host at all, and only "online" (0x0004) does.
+                        // An offline approval (0x0002) or decline (0x0003) used to fall through with
+                        // the host never contacted: the slip then read STATUS: APPROVED from the EMV
+                        // code alone, cash was handed out and the cardholder was never charged, and
+                        // the journal row was CANCELLED, so nobody saw it (field, 2026-10-27).
+                        // Decided before the PIN prompt so nobody types a PIN for a tap that goes
+                        // nowhere. Ends as a terminal DECLINE with a reason: the receipt, the journal
+                        // row (pushed to MyView) and the register reply all say so. See TapOutcome.
+                        if (GlobalPara.atmMode) {
+                            final TapOutcome.Decision tap = TapOutcome.decide(rcDataAnalyze.transResult);
+                            if (!TapOutcome.sendsToHost(tap)) {
+                                Log.e(TAG, "TAP-03: contactless kernel verdict " + String.format("0x%04X", rcDataAnalyze.transResult)
+                                        + " (" + tap + ") - declining at the terminal, host NOT contacted");
+                                GlobalPara.transactionResult = 0x0003; // Decline
+                                GlobalPara.atmResponseCode = TapOutcome.responseCode(tap, rcDataAnalyze.transResult);
+                                GlobalPara.atmResponseMessage = TapOutcome.reason(tap);
+                                GlobalPara.atmHostCallSuccess = false;
+                                ui_ShowMsg("Please insert card\n");
+                                break;
+                            }
                         }
 
                         // ATM MODE: Request PIN entry for contactless (tap) transactions
