@@ -48,6 +48,147 @@ Template:
 
 ---
 
+## 6.2.21 — 2026-10-27 · a tap the card settled offline printed an APPROVED slip the processor never saw (TAP-03) · every contactless brand forced online in the kernel configuration · reader errors in plain words (TAP-05) · `receipt_printing` CasHUB parameter (RCPT-04) · base 6.2.20 · versionCode 83
+
+Field report 2026-10-27: "when tap is declined the receipt says approved." A contactless kernel can
+end a tap three ways: the card approves it offline, the card declines it offline, or go online. The
+app only contacted the processor for "go online"; the other two fell through, and the receipt counted
+any EMV approval as success. So a small tap that the card settled offline (under the brand's floor
+limit in the Castles sample configuration we shipped: Visa $27, Discover $150, Amex $20, JCB $27,
+UnionPay $20) printed STATUS: APPROVED with no auth code and no reference number, the merchant handed
+out the cash, and the cardholder was never charged. The journal filed the row as CANCELLED because
+there was no host code, so it never reached the Reprint picker or MyView. Inserted chip cards were
+never affected (the contact floor limit is forced to zero in ATM mode); Mastercard and US Common
+Debit taps were not either (their contactless floors were already zero, Mastercard since 6.2.17).
+Exposed since 6.2.12, when taps first reached the host.
+
+### Highlights
+
+Three independent fixes so that no single one has to hold: the kernel configuration now asks every
+brand for an online cryptogram with a zero floor limit; a tap the kernel does not send online ends at
+the terminal as a DECLINE with a reason, never as an approval; and "approved" on the slip, the screen
+and the journal row now means one thing only, that the host said so. New optional parameter
+`receipt_printing` turns the automatic slip off for merchants who do not want paper receipts.
+
+### What operators and customers will notice
+
+- A tap the card tries to settle offline ends with **"Tap not sent to bank - please insert card"**
+  on the screen and on the slip (STATUS: DECLINED, code `CL_OFFLINE`); a card that declines the tap
+  itself shows "Card declined the tap - please insert card" (`CL_DECLINED`). The inserted chip always
+  goes online. With the configuration change this should no longer happen on US cards; if it does,
+  the card refused the online request and the customer should insert it.
+- Taps of $30 and over on Visa, $40 on Amex and $300 on Discover no longer get the "no card"
+  `A00000E8` refusal: the contactless transaction limits are raised to the value the Mastercard group
+  already had (999999.99), so the withdrawal limits in CasHUB are the only limits.
+- Transaction History and MyView show these taps as DECLINED rows with the card's last four, where
+  they used to be invisible CANCELLED rows. **To tell whether a field terminal was hit before this
+  release:** Admin ▸ Transaction History ▸ CANCELLED rows that carry a card last four and an amount
+  (a real cancel never has a card).
+- A tap the reader could not complete now says why in plain words on the screen and the slip, with
+  the kernel code kept in the journal and MyView: "More than one card detected - present one card"
+  (a wallet with two tap cards, seen on the bench 2026-10-27), "No card read - try again or insert
+  card", "Card not read - try again or insert card", "Amount over the tap limit - please insert card",
+  "See your phone, then tap again". Before this the slip read "Contactless read error - 0xA00000F3",
+  which stores took for a bank decline. The transaction still ends; a retry on the card screen is
+  TAP-06, planned for 6.2.22.
+- `receipt_printing=false`: nothing prints after a transaction and the Print Receipt button is
+  hidden; the receipt screen is the record (30 s, 60 s with a tender). Reprint Receipt (ellipsis and
+  Admin), the Detail Report and Host Totals still print on request. The out-of-paper banner and the
+  paper status sent to the host are unchanged on purpose (owner, 2026-10-27: merchants still need
+  paper for the reports). Admin card shows `Receipt: on/off` next to Tips and Swipe.
+
+### Fixes
+
+**Transaction**
+- A contactless tap that the kernel settled offline (approved or declined) was never sent to the
+  processor and still printed STATUS: APPROVED; the journal row was CANCELLED. Now decided before the
+  PIN prompt: only the kernel's "online" verdict reaches the host, anything else is a terminal decline
+  with a reason, journaled as DECLINED and pushed. `TapOutcome` (pure Java), `MainActivity`
+  contactless path. `TAP-03`
+- The receipt's success test accepted the EMV result code (0x0002, and 0x0004 "go online" commented
+  as "approved, alternative code") as an approval. The slip, the screen and the tender summary now use
+  the journal's rule: approved means the host answered approved. `Fragment_page_receipt`,
+  `JournalOutcome.approved()`. `TAP-03`
+
+- A contactless reader error (`performTransactionEx` or `analyzeTransactionEx` failing) printed the
+  kernel's hex code as the reason. `TapReadError` (pure Java) maps the CtEMVCL return codes to
+  customer wording; the code stays in `atmResponseCode` for the journal, the history card, the
+  reprint and the MyView push. `TAP-05`
+
+**Contactless kernel configuration** (`app/src/main/assets/emvcl_config.xml`, certification-sensitive,
+tell EFX and Castles) · every transaction-type group of each brand, Mastercard already correct:
+
+| Brand (kernel) | Online cryptogram required (TTQ byte 2 bit 8) | Reader floor limit | Contactless transaction limit |
+|---|---|---|---|
+| Visa, A00000037900 (K03) | was clear, now set | DF02 $27.00 and program floors $10.01 to $30.01, 9F1B $20.04 → 0 | DF00 $30.00 → 999999.99 |
+| US Common Debit (K03) | was clear, now set | DF02 already 0; 9F1B $10.00 → 0 | already 999999.99 |
+| JCB (K05) | was clear, now set | DF02 $27.00, program floors, 9F1B $20.04 → 0 | DF00 $30.00 → 999999.99 |
+| Discover, Discover US Debit (K06) | was clear, now set | DFAF35 $150.00 → 0 | DFAF34 $300.00 → 999999.99 |
+| UnionPay (K07) | was clear, now set | DF02 $20.00, 9F1B $50.00 → 0 | DF00 $30.00 → 999999.99 |
+| Amex (K04) | no TTQ | DF52 $20.00 → 0 | DF50 $40.00 → 999999.99 |
+| Mastercard (K02) | no TTQ; terminal type 14 online-only, TAC-Online floor bit | DF8123 already 0 | already 999999.99 |
+
+Pinned by `ContactlessConfigOnlineOnlyTest`, which parses the shipped file and fails if any brand's
+floor is not zero, its online-cryptogram bit is clear or its limit is below $5,000. The Interac and
+MyDebit groups (kernel 00, not accepted by US networks) are left as Castles shipped them.
+
+**Admin**
+- New CasHUB key `receipt_printing` (default on), applied like `swipe_enabled`: `GlobalPara`,
+  `AtmSettingsManager`, `KmsConfigStore` backup and restore, `CasHubParams`, Admin card. `RCPT-04`
+
+### Security / PCI
+
+- An ATM never approves without the processor. Before this release a tap could put cash in a
+  customer's hand on the card's own say-so, with no authorisation and no charge: a loss for the
+  merchant on every such tap, and an opening for anyone with a card that approves offline. Closed
+  three ways (configuration, terminal guard, host-only approval rule).
+- The kernel configuration is part of the certified EMV setup. The changes are limited to the online
+  decision and the contactless limits; nothing else in the file moved. See TAP-04 for the sample
+  values that remain.
+
+### Known issues and deferred
+
+- `TAP-04`: other Castles sample values still in the contactless configuration, not changed here to
+  keep the certified change to what the bug needed: Amex group country 0620 and currency 0978 (EUR),
+  UnionPay 0156/0156, Visa terminal type 9F35 = 00, US Common Debit TTQ without online PIN support.
+  Raise with EFX and Castles together with the TAP-03 change.
+- `TAP-06`: a reader error (two cards, no card, phone wallet) still ends the transaction; the customer
+  re-enters the amount. A bounded retry on the card screen, steering to insert after the second
+  failure, follows the swipe retry pattern and needs its own bench pass with a wallet, a phone and a
+  bare card. Planned for 6.2.22.
+- BATCH-01 automatic batch close, HOST-16/17 host re-init after a CasHUB host change, Super PIN
+  always-on decision: unchanged.
+
+### Verification
+
+- Unit: 616 tests, 613 pass, 3 pre-existing failures (`EmvTagEnhancerTest` ×2,
+  `HyosungProtocolTest.testProcessorConfigDns`). New: `TapOutcomeTest` (7), `TapReadErrorTest` (8),
+  `ContactlessConfigOnlineOnlyTest` (4, fails on the 6.2.20 file), `KmsConfigStoreReceiptPrintingTest`
+  (5), `JournalOutcomeTest` +1.
+- Bench (S1F4 PRO, MKSK debug build of this tree over 6.2.20, EFX, 2026-10-27): the new kernel
+  configuration loaded at app start; a tapped balance inquiry and a tapped $10 withdrawal (owner's
+  card) both came back from the kernel as "go online", reached EFX and were approved, journaled and
+  shown on the receipt screen; with `receipt_printing` off (debug hook) the approved withdrawal showed
+  the receipt screen with no Print button and printed nothing, then Reprint Receipt printed a duplicate;
+  with it back on the Print button returned. A wallet with two tap cards ended the tap at the reader
+  with code A00000F3, journaled as DECLINED (this build adds the wording). Staged approved and declined
+  screens (adb preview) confirmed the host-only rule: approved shows auth and reference, declined shows
+  the reason box. Not exercised: an offline-approving card (none on the bench; the configuration and the
+  guard are unit-tested), Mastercard tap on this build, the release-signed APK itself on a terminal.
+- Driving the bench over adb: do not send the Back key; it finishes the kiosk activity and the terminal's
+  renderer deadlocked twice (ANR, bugreport kept), which needed a reboot. Not a customer path.
+
+### Upgrade notes
+
+CasHUB plain-install push. The kernel configuration is loaded when the app starts, which the install
+does. No database change. One new optional CasHUB parameter:
+
+| Key | Default | Effect |
+|---|---|---|
+| `receipt_printing` | `true` | `true`/`false`/`1`/`0`. Off: no slip is printed after a transaction and the Print Receipt button is hidden; the screen is the record. Reprint Receipt, the Detail Report and Host Totals still print. Out-of-paper detection unchanged. Shown as `Receipt: on/off` on the Admin card. |
+
+---
+
 ## 6.2.20 — 2026-10-22 · Tender Amount and Change Due on the approval screen for unintegrated stores (TNDR-01) · amount typed from the cents, presets as shortcuts (AMT-04) · suggested tips set from CasHUB (TIP-02) · a decline always prints its reason (RCPT-03, HOST-15) · IMEI on the Admin Network card (ADM-10) · base 6.2.19 · versionCode 82
 
 Partner feedback after the Jushi go-live call (2026-10-21). A store that is not integrated with its
