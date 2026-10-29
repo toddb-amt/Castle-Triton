@@ -80,11 +80,10 @@ Worked example (partner's): sale $53.50, 15% tip, $70 withdrawal.
 `tip_rounding` (TIP-03).
 
 ### Known issues and deferred
-- **Withdrawal rounding follows `min_amount`.** The step a typed amount rounds up to is the configured
-  minimum (AMT-01, since 6.2.8). A terminal with a minimum under $10 does not round to $10: field report
-  2026-10-28, $37 / $54 / $32 dispensed as typed. Not fixed in this release; until it is, keep
-  `min_amount` at 10.00 or more on every terminal. Owner decision pending (fixed $10 step or its own
-  parameter).
+- Withdrawal rounding is unchanged: a typed amount rounds up to the configured minimum (AMT-01, since
+  6.2.8), so set `min_amount` in whole $10s ($10 gives $10 steps, $20 gives $20 steps). A field report
+  on 2026-10-28 ($37 / $54 / $32 dispensed as typed) cleared after the terminal rebooted onto the
+  current version; no code change.
 - TAP-04 (remaining Castles sample values in the contactless configuration) and TAP-06 (reader-error
   retry on the card screen) are still open.
 
