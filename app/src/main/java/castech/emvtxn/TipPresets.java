@@ -75,7 +75,12 @@ public final class TipPresets {
 
     /** The tip for option {@code i}: a percentage of the sale (half-up at the cent) or the fixed amount. */
     public long tipFor(long saleCents, int i) {
-        return dollars ? values[i] : TipQuote.percentOf(saleCents, (int) values[i]);
+        return tipFor(saleCents, i, TipRounding.NONE);
+    }
+
+    /** TIP-03 (6.2.22): the same, rounded by {@code tip_rounding}; a dollar preset rounds too ($2.50 → $3 with dollar). */
+    public long tipFor(long saleCents, int i, TipRounding rounding) {
+        return dollars ? rounding.round(values[i]) : rounding.percentOf(saleCents, (int) values[i]);
     }
 
     /** The percentage of option {@code i}; 0 for a dollar preset. */

@@ -55,6 +55,7 @@ public final class KmsConfigStore {
                     "use_flat_fee="   + GlobalPara.atmUseFlatFee         + "\n" +
                     "tips_enabled="   + GlobalPara.atmTipsEnabled        + "\n" +
                     "tip_presets="    + GlobalPara.atmTipPresets.toParam() + "\n" +
+                    "tip_rounding="   + GlobalPara.atmTipRounding.toParam() + "\n" +
                     "swipe_enabled="  + GlobalPara.atmSwipeEnabled       + "\n" +
                     "receipt_printing=" + GlobalPara.atmReceiptPrinting  + "\n" +
                     "flat_fee="       + GlobalPara.atmFlatFeeAmount      + "\n" +
@@ -150,6 +151,7 @@ public final class KmsConfigStore {
                     case "use_flat_fee":   GlobalPara.atmUseFlatFee = Boolean.parseBoolean(v.trim()); break;
                     case "tips_enabled":   GlobalPara.atmTipsEnabled = parseBool(k, v, GlobalPara.atmTipsEnabled); break;
                     case "tip_presets":    GlobalPara.atmTipPresets = tipPresets(k, v, GlobalPara.atmTipPresets); break;
+                    case "tip_rounding":   GlobalPara.atmTipRounding = tipRounding(k, v, GlobalPara.atmTipRounding); break;
                     case "swipe_enabled":  GlobalPara.atmSwipeEnabled = parseBool(k, v, GlobalPara.atmSwipeEnabled); break;
                     case "receipt_printing": GlobalPara.atmReceiptPrinting = parseBool(k, v, GlobalPara.atmReceiptPrinting); break;
                     // Money values must be >= 0: AmountBreakdown refuses a negative fee loudly, so a
@@ -180,6 +182,16 @@ public final class KmsConfigStore {
     private static TipPresets tipPresets(String key, String raw, TipPresets current) {
         try {
             return TipPresets.parse(raw);
+        } catch (IllegalArgumentException bad) {
+            Log.w(TAG, "Config " + key + "=" + raw.trim() + " rejected (" + bad.getMessage() + ") — keeping " + current.toParam());
+            return current;
+        }
+    }
+
+    /** TIP-03: none / nickel / dollar; anything else is logged with the reason and the current value kept. */
+    private static TipRounding tipRounding(String key, String raw, TipRounding current) {
+        try {
+            return TipRounding.parse(raw);
         } catch (IllegalArgumentException bad) {
             Log.w(TAG, "Config " + key + "=" + raw.trim() + " rejected (" + bad.getMessage() + ") — keeping " + current.toParam());
             return current;

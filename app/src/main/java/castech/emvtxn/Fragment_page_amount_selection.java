@@ -224,7 +224,7 @@ public class Fragment_page_amount_selection extends Fragment {
         GlobalPara.atmAccountType = GlobalPara.ATM_ACCOUNT_CHECKING;
         if (mainActivity != null) {
             boolean tip = TipQuote.offer(GlobalPara.atmTipsEnabled, false, amounts, GlobalPara.atmTipPresets,
-                    minCents, maxCents, GlobalPara.atmUseFlatFee, GlobalPara.atmFlatFeeAmount, GlobalPara.atmPercentageFee);
+                    GlobalPara.atmTipRounding, minCents, maxCents, GlobalPara.atmUseFlatFee, GlobalPara.atmFlatFeeAmount, GlobalPara.atmPercentageFee);
             mainActivity.navigateToPage(tip ? GlobalDef.d_PAGE_TIP : GlobalDef.d_PAGE_TRANSACTION);
         } else {
             android.util.Log.e(TAG, "mainActivity is null!");

@@ -13,7 +13,9 @@ import java.util.List;
  * fixed dollar amounts; the overloads without presets mean {@link TipPresets#DEFAULT}.
  * Every tipped option is {@code AmountBreakdown.of(sale, tip, step, roundToStep = true, fee…)}:
  * the tip changed the amount, so it rounds to the step (6.2.13 review C1 only protects a preset
- * on its own). The maximum applies to the withdrawal (T6).
+ * on its own). The maximum applies to the withdrawal (T6). TIP-03 (6.2.22): every tip, preset or
+ * custom, is rounded by {@link TipRounding} ({@code tip_rounding}); the overloads without it mean
+ * {@link TipRounding#NONE}.
  */
 public final class TipQuote {
 
@@ -46,8 +48,11 @@ public final class TipQuote {
         public final long maxTipCents;
         /** T7: tip larger than the sale — ask once before continuing. */
         public final boolean exceedsSale;
-        Custom(AmountBreakdown amounts, String failure, long maxTipCents, boolean exceedsSale) {
+        /** TIP-03: tip_rounding changed the typed tip — show the rounded tip before continuing. */
+        public final boolean rounded;
+        Custom(AmountBreakdown amounts, String failure, long maxTipCents, boolean exceedsSale, boolean rounded) {
             this.amounts = amounts; this.failure = failure; this.maxTipCents = maxTipCents; this.exceedsSale = exceedsSale;
+            this.rounded = rounded;
         }
     }
 
@@ -59,14 +64,16 @@ public final class TipQuote {
     public final boolean skipScreen;
     public final long maxWithdrawalCents;
 
+    public final TipRounding rounding;
     private final long stepCents;
     private final boolean useFlatFee;
     private final double flatFeeDollars;
     private final double percentFee;
 
     private TipQuote(AmountBreakdown noTip, List<Option> options, long customLimitCents, long maxWithdrawalCents,
-                     long stepCents, boolean useFlatFee, double flatFeeDollars, double percentFee) {
+                     TipRounding rounding, long stepCents, boolean useFlatFee, double flatFeeDollars, double percentFee) {
         this.noTip = noTip;
+        this.rounding = rounding;
         this.options = Collections.unmodifiableList(options);
         this.customLimitCents = customLimitCents;
         this.maxWithdrawalCents = maxWithdrawalCents;
@@ -92,22 +99,31 @@ public final class TipQuote {
 
     public static TipQuote of(AmountBreakdown noTip, TipPresets presets, long stepCents, long maxWithdrawalCents,
                               boolean useFlatFee, double flatFeeDollars, double percentFee) {
+        return of(noTip, presets, TipRounding.NONE, stepCents, maxWithdrawalCents, useFlatFee, flatFeeDollars, percentFee);
+    }
+
+    public static TipQuote of(AmountBreakdown noTip, TipPresets presets, TipRounding rounding, long stepCents,
+                              long maxWithdrawalCents, boolean useFlatFee, double flatFeeDollars, double percentFee) {
         if (presets == null) presets = TipPresets.DEFAULT;
+        if (rounding == null) rounding = TipRounding.NONE;
         long sale = noTip.sale;
         long limit = sale <= 0 ? 0 : Math.max(0, largestReachableWithdrawal(maxWithdrawalCents, stepCents) - sale);
+        limit = limit / rounding.unitCents * rounding.unitCents;     // TIP-03: the largest tip is a whole unit
         List<Option> opts = new ArrayList<>(presets.size());
         for (int i = 0; i < presets.size(); i++) {
-            long tip = sale <= 0 ? 0 : presets.tipFor(sale, i);
+            long tip = sale <= 0 ? 0 : presets.tipFor(sale, i, rounding);
             AmountBreakdown a = null;
             boolean enabled = false;
             if (sale > 0 && tip > 0) {
                 a = AmountBreakdown.of(sale, tip, stepCents, true, useFlatFee, flatFeeDollars, percentFee);
                 enabled = a.withdrawal <= maxWithdrawalCents;
             }
-            opts.add(new Option(presets.label(i), presets.percent(i), tip, a, enabled,
+            // TIP-03: a dollar preset the rounding moved ($2.50 → $3) shows what is charged
+            String label = presets.dollars && tip > 0 ? TipPresets.dollarLabel(tip) : presets.label(i);
+            opts.add(new Option(label, presets.percent(i), tip, a, enabled,
                     enabled ? "" : "Over $" + shortDollars(maxWithdrawalCents) + " limit"));
         }
-        return new TipQuote(noTip, opts, limit, maxWithdrawalCents, stepCents, useFlatFee, flatFeeDollars, percentFee);
+        return new TipQuote(noTip, opts, limit, maxWithdrawalCents, rounding, stepCents, useFlatFee, flatFeeDollars, percentFee);
     }
 
     /** The one decision the two flows make: show the tip screen or go straight to the card (T1, T2, T6). */
@@ -120,20 +136,33 @@ public final class TipQuote {
     public static boolean offer(boolean tipsEnabled, boolean balanceInquiry, AmountBreakdown noTip, TipPresets presets,
                                 long stepCents, long maxWithdrawalCents, boolean useFlatFee, double flatFeeDollars,
                                 double percentFee) {
-        if (!tipsEnabled || balanceInquiry || noTip == null || noTip.sale <= 0) return false;
-        return !of(noTip, presets, stepCents, maxWithdrawalCents, useFlatFee, flatFeeDollars, percentFee).skipScreen;
+        return offer(tipsEnabled, balanceInquiry, noTip, presets, TipRounding.NONE, stepCents, maxWithdrawalCents,
+                useFlatFee, flatFeeDollars, percentFee);
     }
 
-    /** Validates a custom tip (T7): ≥ 1 cent, withdrawal within the maximum; flags tip > sale. */
+    public static boolean offer(boolean tipsEnabled, boolean balanceInquiry, AmountBreakdown noTip, TipPresets presets,
+                                TipRounding rounding, long stepCents, long maxWithdrawalCents, boolean useFlatFee,
+                                double flatFeeDollars, double percentFee) {
+        if (!tipsEnabled || balanceInquiry || noTip == null || noTip.sale <= 0) return false;
+        return !of(noTip, presets, rounding, stepCents, maxWithdrawalCents, useFlatFee, flatFeeDollars, percentFee).skipScreen;
+    }
+
+    /**
+     * Validates a custom tip (T7): ≥ 1 cent, rounded by {@link #rounding} (TIP-03), withdrawal within
+     * the maximum; flags tip > sale and a tip the rounding changed.
+     */
     public Custom custom(long tipCents) {
-        if (tipCents < 1) return new Custom(null, TOO_SMALL, customLimitCents, false);
+        if (tipCents < 1) return new Custom(null, TOO_SMALL, customLimitCents, false, false);
         // The limit is exactly "the largest tip whose rounded withdrawal fits" — so anything above it
         // is OVER_LIMIT, decided BEFORE any addition: a huge value typed on the keypad must never
         // reach sale + tip, where it would wrap negative and pass the maximum check (security review).
-        if (tipCents > customLimitCents) return new Custom(null, OVER_LIMIT, customLimitCents, false);
-        AmountBreakdown a = AmountBreakdown.of(noTip.sale, tipCents, stepCents, true, useFlatFee, flatFeeDollars, percentFee);
-        if (a.withdrawal > maxWithdrawalCents) return new Custom(null, OVER_LIMIT, customLimitCents, false);
-        return new Custom(a, null, customLimitCents, tipCents > noTip.sale);
+        // A typed tip up to half a unit above the limit can still round down onto it (TIP-03).
+        if (tipCents > customLimitCents + rounding.unitCents) return new Custom(null, OVER_LIMIT, customLimitCents, false, false);
+        long tip = rounding.round(tipCents);
+        if (tip > customLimitCents) return new Custom(null, OVER_LIMIT, customLimitCents, false, false);
+        AmountBreakdown a = AmountBreakdown.of(noTip.sale, tip, stepCents, true, useFlatFee, flatFeeDollars, percentFee);
+        if (a.withdrawal > maxWithdrawalCents) return new Custom(null, OVER_LIMIT, customLimitCents, false, false);
+        return new Custom(a, null, customLimitCents, tip > noTip.sale, tip != tipCents);
     }
 
     /** "$500" for whole dollars, "$500.50" otherwise — the label sits under a 100 dp button. */

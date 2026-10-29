@@ -131,6 +131,8 @@ public class GlobalPara
 	public static volatile boolean atmTipsEnabled = false;
 	/** TIP-02 (6.2.20): the three suggested tips, from CasHUB {@code tip_presets}; 10%, 15%, 20% unless pushed. */
 	public static volatile TipPresets atmTipPresets = TipPresets.DEFAULT;
+	/** TIP-03 (6.2.22): CasHUB {@code tip_rounding}; none unless pushed (nickel / dollar round every tip so the tender has no pennies). */
+	public static volatile TipRounding atmTipRounding = TipRounding.NONE;
 	/** MSR-01 (6.2.14): CasHUB `swipe_enabled`, default ON. Off → every swipe is refused at the terminal. */
 	public static volatile boolean atmSwipeEnabled = true;
 	/** RCPT-04 (6.2.21): CasHUB `receipt_printing`, default ON. Off → no slip is printed after a transaction (the screen is the record; Reprint Receipt and the reports still print). */

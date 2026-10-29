@@ -104,7 +104,7 @@ public class Fragment_page_tip extends Fragment {
             goToCard();
             return;
         }
-        quote = TipQuote.of(noTip, GlobalPara.atmTipPresets, Money.toCents(GlobalPara.atmMinAmount),
+        quote = TipQuote.of(noTip, GlobalPara.atmTipPresets, GlobalPara.atmTipRounding, Money.toCents(GlobalPara.atmMinAmount),
                 Money.toCents(GlobalPara.atmMaxAmount), GlobalPara.atmUseFlatFee, GlobalPara.atmFlatFeeAmount,
                 GlobalPara.atmPercentageFee);
         guard.onShown();
@@ -195,7 +195,9 @@ public class Fragment_page_tip extends Fragment {
         builder.setTitle("Tip amount");
         final EditText input = new EditText(getContext());
         input.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
-        input.setHint("Enter tip (up to " + currency.format(quote.customLimitCents / 100.0) + ")");
+        String nearest = quote.rounding.describe();       // TIP-03: say up front that the tip rounds
+        input.setHint("Enter tip (up to " + currency.format(quote.customLimitCents / 100.0)
+                + (nearest.isEmpty() ? "" : ", rounds to " + nearest) + ")");
         builder.setView(input);
         builder.setPositiveButton("Confirm", new DialogInterface.OnClickListener() {
             @Override public void onClick(DialogInterface d, int which) {
@@ -211,11 +213,22 @@ public class Fragment_page_tip extends Fragment {
                             + " (withdrawal limit " + currency.format(quote.maxWithdrawalCents / 100.0) + ").");
                     return;
                 }
-                if (c.exceedsSale) {
-                    // T7: a tip larger than the sale is asked about once
+                if (c.exceedsSale || c.rounded) {
+                    // T7: a tip larger than the sale is asked about once. TIP-03: a tip the rounding
+                    // changed is shown rounded before the customer goes on.
+                    String message = "";
+                    if (c.rounded) {
+                        message = "Your tip of " + currency.format(cents / 100.0) + " rounds to "
+                                + currency.format(c.amounts.tip / 100.0) + " (" + quote.rounding.describe() + ").";
+                    }
+                    if (c.exceedsSale) {
+                        message += (message.isEmpty() ? "" : "\n\n") + "Tip " + currency.format(c.amounts.tip / 100.0)
+                                + " on a " + currency.format(c.amounts.sale / 100.0) + " sale?";
+                    } else {
+                        message += "\n\nContinue?";
+                    }
                     AlertDialog.Builder ask = new AlertDialog.Builder(getContext());
-                    ask.setMessage("Tip " + currency.format(c.amounts.tip / 100.0) + " on a "
-                            + currency.format(c.amounts.sale / 100.0) + " sale?");
+                    ask.setMessage(message);
                     ask.setPositiveButton("Yes", new DialogInterface.OnClickListener() {
                         @Override public void onClick(DialogInterface d2, int w2) { openDialog = null; choose(c.amounts); }
                     });
