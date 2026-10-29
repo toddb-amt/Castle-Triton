@@ -268,6 +268,7 @@ atmDukptKeySet = 0x0000C000;    // DUKPT key location
 | `docs/TERMINAL_UPLOAD_GUIDE.md` | Loader deployment guide |
 | `docs/ATM_TESTING_GUIDE.md` | 10-phase manual test plan |
 | `docs/CASHLESS_ATM_DEVELOPMENT.md` | Development journal |
+| `docs/CASHUB-PARAMETER-HANDOFF.md` | New or changed CasHUB parameter: hand-off to the provisioning app (required for every release that changes a key) |
 | `docs/SDK_TRANSACTION_FLOW_ANALYSIS.md` | EMV SDK analysis |
 | `PIN_CRYPTOGRAM_ISSUE.md` | Current blocking issue |
 | `ATM_HOST_INTEGRATION_TODO.md` | Remaining integration tasks |
