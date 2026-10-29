@@ -48,6 +48,65 @@ Template:
 
 ---
 
+## 6.2.22 — 2026-10-29 · tips round to the nickel or the dollar so the Tender Amount has no pennies (TIP-03) · base 6.2.21 · versionCode 84
+
+### Highlights
+Pennies are no longer made. On the approval screen the clerk keys the Tender Amount into the POS, and
+the tender is the withdrawal (whole tens) minus the tip, so a 15% tip of $8.03 gave a $61.97 tender. A
+new CasHUB parameter, `tip_rounding`, rounds every tip to the nickel or the dollar, so the tender never
+has pennies. Absent or `none` keeps the old behaviour.
+
+### What operators and customers will notice
+- With `tip_rounding = nickel` the tip buttons show tips rounded half-up to 5¢ (15% of $53.50 = $8.05);
+  with `dollar` to whole dollars ($8.00). A tip that would round to nothing becomes 5¢ or $1.
+- The custom-tip box says "rounds to nearest 5¢" (or $1). A typed tip the rounding changed is shown
+  before the customer goes on: "Your tip of $3.03 rounds to $3.05 (nearest 5¢). Continue?"
+- A dollar tip preset the rounding moves shows the amount charged on its button (`$2.50` reads `$3`
+  under dollar rounding).
+- The sale is used as typed. If staff key $53.47, the tender is still on a nickel and Change Due keeps
+  the odd pennies (partner confirmed 2026-10-29: staff are expected to key sales in nickels).
+- Admin fee card: `Tips: on (10%, 15%, 20%; nearest 5¢)`.
+
+Worked example (partner's): sale $53.50, 15% tip, $70 withdrawal.
+
+| `tip_rounding` | Tip | Change Due | Tender |
+|---|---|---|---|
+| `none` | $8.03 | $8.47 | $61.97 |
+| `nickel` | $8.05 | $8.45 | $61.95 |
+| `dollar` | $8.00 | $8.50 | $62.00 |
+
+### Fixes
+**Transaction** · Tender Amount could carry pennies the customer cannot be paid; tips now round by
+`tip_rounding` (TIP-03).
+
+### Known issues and deferred
+- **Withdrawal rounding follows `min_amount`.** The step a typed amount rounds up to is the configured
+  minimum (AMT-01, since 6.2.8). A terminal with a minimum under $10 does not round to $10: field report
+  2026-10-28, $37 / $54 / $32 dispensed as typed. Not fixed in this release; until it is, keep
+  `min_amount` at 10.00 or more on every terminal. Owner decision pending (fixed $10 step or its own
+  parameter).
+- TAP-04 (remaining Castles sample values in the contactless configuration) and TAP-06 (reader-error
+  retry on the card screen) are still open.
+
+### Verification
+- Unit suite (`testMkskDebugUnitTest`): 637 tests, 634 pass; the 3 failures (EmvTagEnhancerTest x2,
+  HyosungProtocolTest.testProcessorConfigDns) are pre-existing. New: `TipRoundingTest` 7,
+  `TipQuoteRoundingTest` 10, `KmsConfigStoreTipRoundingTest` 4.
+- Bench S1F4 PRO, 2026-10-29, debug build of this tree, EFX: `tip_rounding = nickel` delivered by the
+  provisioning app's CasHUB sync (log `tipRounding=nickel`); tapped $1.11 sale, 10% tip shown and
+  charged as $0.10 (unrounded would be $0.11), withdrawal $10.00, fee $1.00, kernel "go online", EFX
+  approved 00, journaled and pushed.
+- Not exercised on the bench: the custom-tip rounding dialog, `dollar` mode, a register (POS) sale with
+  a tip, the release-signed APK itself.
+
+### Upgrade notes
+CasHUB plain-install push. Nothing needs to be set: `tip_rounding` is optional and absent means `none`.
+To turn it on, set it in the provisioning app (catalogue entry from the hand-off
+`reference/terminal-app/CHANGES-6.2.21-6.2.22.md`) on the terminal or merchant and Sync. Clearing the
+value does not switch a terminal back: push `none`. Terminals on 6.2.21 or older ignore the key.
+
+---
+
 ## 6.2.21 — 2026-10-27 · a tap the card settled offline printed an APPROVED slip the processor never saw (TAP-03) · every contactless brand forced online in the kernel configuration · reader errors in plain words (TAP-05) · `receipt_printing` CasHUB parameter (RCPT-04) · base 6.2.20 · versionCode 83
 
 Field report 2026-10-27: "when tap is declined the receipt says approved." A contactless kernel can
