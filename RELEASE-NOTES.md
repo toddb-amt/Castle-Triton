@@ -48,6 +48,38 @@ Template:
 
 ---
 
+## 6.2.23 — 2026-10-30 · the amount screen starts empty for every customer (AMT-05) · base 6.2.22 · versionCode 85
+
+### Highlights
+Since 6.2.20, after a transaction reached the receipt screen (approved or declined), the next customer
+found the previous customer's amount already typed on the Enter Amount screen. They could press
+Continue on it without typing. 6.2.23 clears the amount every time the screen opens. No parameter
+changes.
+
+### What operators and customers will notice
+- Enter Amount always opens at $0.00, after Done, after New Transaction and after a cancel.
+
+### Fixes
+- **Transaction:** last customer's amount shown on the next Enter Amount screen. The screen's reset
+  ran while the screen was detached by the page swiper, so it was skipped, and the screen rebuilt
+  itself from the stored amount. The typed amount and its preset flag now live in
+  `AmountEntrySession`, which `MainActivity.navigateToPage` starts fresh on every showing; a rebuilt
+  screen also starts empty. Exposure: 6.2.20 to 6.2.22 (AMT-04 made the stored amount visible).
+  AMT-05.
+
+### Verification
+- Unit: `AmountEntrySessionTest` 6 (a showing clears the amount and the preset flag; typing after a
+  preset starts from the cents). Suite 643 run, 640 pass; the 3 failures are the pre-existing ones
+  (EmvTagEnhancerTest x2, HyosungProtocolTest testProcessorConfigDns).
+- Bench 2026-10-30 (debug 6.2.23): bug first reproduced on 6.2.22 ($10.00 left after a declined tap,
+  Done). On 6.2.23, with the debug receipt preview: typed $12.34, receipt, Done, Withdrawal: $0.00;
+  preset $20, receipt, New Transaction: $0.00. Not exercised: a real card transaction on 6.2.23.
+
+### Upgrade notes
+- CasHUB plain-install push. No configuration change; no new parameter, so no provisioning hand-off.
+
+---
+
 ## 6.2.22 — 2026-10-29 · tips round to the nickel or the dollar so the Tender Amount has no pennies (TIP-03) · base 6.2.21 · versionCode 84
 
 ### Highlights
