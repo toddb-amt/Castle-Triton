@@ -2517,6 +2517,15 @@ public class MainActivity extends AppCompatActivity {
                     ((Fragment_page_receipt) fragment).refreshDisplay();
                 }
             }
+            // AMT-05 (6.2.23): every showing of the amount screen starts empty. The pager keeps the fragment
+            // (and its typed amount) while the view is torn down, and its setUserVisibleHint reset is skipped
+            // while it is detached; a first visit instantiates a fresh fragment, so nothing to clear there.
+            if (pageIndex == GlobalDef.d_PAGE_AMOUNT_SELECTION) {
+                Fragment fragment = mSectionsPagerAdapter.getCachedFragment(pageIndex);
+                if (fragment instanceof Fragment_page_amount_selection) {
+                    ((Fragment_page_amount_selection) fragment).onShown();
+                }
+            }
             // TIP-01: the pager does not resume/pause adjacent pages — tell the tip page explicitly,
             // so its 30 s timer starts when shown and can never fire into the card phase (LIFE-02).
             if (mViewPager.getCurrentItem() == GlobalDef.d_PAGE_TIP && pageIndex != GlobalDef.d_PAGE_TIP) {
