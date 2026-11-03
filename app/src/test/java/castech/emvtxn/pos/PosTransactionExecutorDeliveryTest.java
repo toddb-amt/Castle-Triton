@@ -53,6 +53,25 @@ public class PosTransactionExecutorDeliveryTest {
     }
 
     @Test
+    public void aResultThatWentOutIsWatchedForASilentlyCutSocket() throws Exception {
+        // POS-20 (6.2.25): send() true only means queued; a socket cut without a close frame takes it anyway
+        gateway.result = cb -> cb.onApproved(approved("663800000008"));
+        exec.onSale("flow-1", sale(685));
+        assertEquals(1, delivery.watched.size());
+        assertEquals("flow-1", delivery.watched.get(0).getFlowId());
+        assertTrue(delivery.held.isEmpty());
+    }
+
+    @Test
+    public void aResultThatDidNotGoOutIsHeldNotWatched() throws Exception {
+        sender.up = false;
+        gateway.result = cb -> cb.onApproved(approved("663800000008"));
+        exec.onSale("flow-1", sale(685));
+        assertEquals(1, delivery.held.size());
+        assertTrue(delivery.watched.isEmpty());
+    }
+
+    @Test
     public void approvalAfterAQuickReconnectIsDeliveredThroughTheProxyGrace() throws Exception {
         gateway.result = cb -> { delivery.epoch++; delivery.sinceDrop = 3_700; cb.onApproved(approved("663800000008")); };
         exec.onSale("flow-1", sale(685));
@@ -151,7 +170,9 @@ public class PosTransactionExecutorDeliveryTest {
         final List<PosEnvelope> held = new ArrayList<>();
         @Override public int connectionEpoch() { return epoch; }
         @Override public long millisSinceLastDrop() { return sinceDrop; }
+        final List<PosEnvelope> watched = new ArrayList<>();
         @Override public void hold(PosEnvelope env) { held.add(env); }
+        @Override public void watch(PosEnvelope env) { watched.add(env); }
     }
 
     private interface Result { void respond(PosTerminalGateway.TransactionCallback cb); }

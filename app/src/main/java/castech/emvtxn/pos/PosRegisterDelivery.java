@@ -104,6 +104,21 @@ public final class PosRegisterDelivery {
         fire();
     }
 
+    /**
+     * POS-20 (6.2.25): a result went out again after a reconnect. Inside the proxy's grace the
+     * register's call was still waiting, so it has the result. Past it, a result the terminal had
+     * counted as delivered may not have reached the register: warn the clerk. A notice already shown
+     * (held) or an ack stays as it is.
+     */
+    public static void afterRedelivery(String flowId, long millisSinceLastDrop) {
+        if (millisSinceLastDrop <= SAFE_GRACE_MILLIS) {
+            update(flowId, Status.DELIVERED);
+            return;
+        }
+        Record r = current;
+        if (r != null && r.status == Status.DELIVERED) update(flowId, Status.SENT_AFTER_RECONNECT);
+    }
+
     public static void clear() {
         current = null;
     }

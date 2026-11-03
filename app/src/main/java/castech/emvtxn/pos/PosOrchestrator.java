@@ -91,15 +91,20 @@ public final class PosOrchestrator {
                 PosResultOutbox box = outbox;
                 if (c == null || box == null) return;
                 String flow = box.heldFlowId();
-                if (box.redeliver(c::sendText, System.currentTimeMillis())
-                        && c.millisSinceLastDrop() <= PosRegisterDelivery.SAFE_GRACE_MILLIS) {
-                    // inside the proxy's grace the register's call was still waiting: it has the result now
-                    PosRegisterDelivery.update(flow, PosRegisterDelivery.Status.DELIVERED);
+                boolean first = box.heldSends() == 0;
+                if (box.redeliver(c::sendText, System.currentTimeMillis()) && first) {
+                    // inside the proxy's grace the register's call was still waiting: it has the result now;
+                    // past it, a result counted as delivered may not have arrived (POS-20): warn the clerk.
+                    // Only the first re-send decides; later ones land after later drops and say nothing.
+                    PosRegisterDelivery.afterRedelivery(flow, c.millisSinceLastDrop());
                 }
             }
             @Override public void onDisconnected(String reason) {
                 Log.d(TAG, "POS disconnected: " + reason);
                 currentState = "reconnecting";
+                // POS-20: a result that went out just before this drop may have gone into a dead socket
+                PosResultOutbox box = outbox;
+                if (box != null) box.onDropped(System.currentTimeMillis());
             }
             @Override public void onEnvelope(PosEnvelope env) {
                 if (env != null && env.isEventAck()) {
@@ -140,6 +145,9 @@ public final class PosOrchestrator {
             }
             @Override public void hold(PosEnvelope env) {
                 box.hold(env, System.currentTimeMillis());
+            }
+            @Override public void watch(PosEnvelope env) {
+                box.watch(env, System.currentTimeMillis());
             }
         };
         executor = new PosTransactionExecutor(gateway, sender, delivery);

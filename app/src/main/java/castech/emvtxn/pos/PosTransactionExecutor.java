@@ -35,12 +35,15 @@ public final class PosTransactionExecutor implements PosCommandDispatcher.Transa
         int connectionEpoch();
         long millisSinceLastDrop();
         void hold(PosEnvelope env);
+        /** POS-20 (6.2.25): a final result that went out, kept in case its socket was already cut. */
+        void watch(PosEnvelope env);
     }
 
     private static final Delivery NO_DELIVERY = new Delivery() {
         @Override public int connectionEpoch() { return 0; }
         @Override public long millisSinceLastDrop() { return Long.MAX_VALUE; }
         @Override public void hold(PosEnvelope env) {}
+        @Override public void watch(PosEnvelope env) {}
     };
 
     public PosTransactionExecutor(PosTerminalGateway gateway,
@@ -218,7 +221,10 @@ public final class PosTransactionExecutor implements PosCommandDispatcher.Transa
         PosRegisterDelivery.Status status = PosRegisterDelivery.classify(sent, requestEpoch, replyEpoch, sinceDrop);
         if (status == PosRegisterDelivery.Status.HELD) {
             delivery.hold(env);
-        } else if (requestEpoch != replyEpoch) {
+        } else {
+            delivery.watch(env);
+        }
+        if (status != PosRegisterDelivery.Status.HELD && requestEpoch != replyEpoch) {
             Log.w(TAG, "POS flow=" + flowId + " reply crossed a reconnect (request on connection "
                     + requestEpoch + ", reply on " + replyEpoch + ", " + (sinceDrop / 1000) + " s after the drop) - "
                     + (status == PosRegisterDelivery.Status.DELIVERED

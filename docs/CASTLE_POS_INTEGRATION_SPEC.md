@@ -191,6 +191,10 @@ Registration error codes:
 
   At most 3 sends, none after 10 minutes. An `event_ack` with the same `flow_id` stops it early (the
   proxy does not send one for responses today). A duplicate is a no-op on the proxy side.
+- From 6.2.25 a response that did go out is also re-sent this way if the socket drops within 60 s
+  after it (or the app restarts in that time): a socket cut silently by the network accepts the send
+  and loses it. So the proxy can see the same final response twice, the second one marked
+  `"redelivery": true`.
 - A deliberate close by the terminal is code 1000 with a reason: `terminal app closing`,
   `terminal host settings changed, reconnecting`, `terminal POS settings changed, reconnecting`,
   `client stopped`; `ack closing` answers a close from the proxy, `superseded` closes a socket the
@@ -539,7 +543,7 @@ an unknown outcome, exactly like a caller-side timeout — query before retrying
   go through normal versioning (semver) and the path prefix bumps:
   `/castle/v2/...`.
 - Adding new optional response fields is non-breaking. Added so far: `surcharge`/`total_cents` on the
-  approved sale (6.2.8), `tip_cents`/`cash_back_cents` (6.2.14, 2026-10-08). Top-level `redelivery`/`original_timestamp` on a redelivered response (6.2.24).
+  approved sale (6.2.8), `tip_cents`/`cash_back_cents` (6.2.14, 2026-10-08). Top-level `redelivery`/`original_timestamp` on a redelivered response (6.2.24); also after a drop within 60 s of sending (6.2.25).
 - Adding new commands is non-breaking (terminals can return `not_supported`).
 - Renaming/removing fields, changing field types, or removing commands
   is breaking — bump the version path.

@@ -88,4 +88,32 @@ public class PosRegisterDeliveryTest {
         PosRegisterDelivery.clear();
         assertNull(PosRegisterDelivery.current());
     }
+
+    // ---- POS-20 (6.2.25): what the clerk is told after a re-send ----
+
+    private static PosRegisterDelivery.Status afterResend(PosRegisterDelivery.Status before, long sinceDrop) {
+        PosRegisterDelivery.publish(new PosRegisterDelivery.Record("flow-1", before, true, "R1"));
+        PosRegisterDelivery.afterRedelivery("flow-1", sinceDrop);
+        PosRegisterDelivery.Status s = PosRegisterDelivery.current().status;
+        PosRegisterDelivery.clear();
+        return s;
+    }
+
+    @Test
+    public void resendInsideTheGraceIsDelivered() {
+        assertEquals(PosRegisterDelivery.Status.DELIVERED, afterResend(PosRegisterDelivery.Status.HELD, 4_000));
+        assertEquals(PosRegisterDelivery.Status.DELIVERED, afterResend(PosRegisterDelivery.Status.DELIVERED, 4_000));
+    }
+
+    @Test
+    public void resendOfAResultThoughtDeliveredPastTheGraceWarnsTheClerk() {
+        assertEquals(PosRegisterDelivery.Status.SENT_AFTER_RECONNECT,
+                afterResend(PosRegisterDelivery.Status.DELIVERED, PosRegisterDelivery.SAFE_GRACE_MILLIS + 1));
+    }
+
+    @Test
+    public void resendPastTheGraceKeepsAnExistingWarningOrAck() {
+        assertEquals(PosRegisterDelivery.Status.HELD, afterResend(PosRegisterDelivery.Status.HELD, 40_000));
+        assertEquals(PosRegisterDelivery.Status.ACKNOWLEDGED, afterResend(PosRegisterDelivery.Status.ACKNOWLEDGED, 40_000));
+    }
 }

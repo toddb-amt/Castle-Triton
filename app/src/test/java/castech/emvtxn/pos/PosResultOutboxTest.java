@@ -153,6 +153,104 @@ public class PosResultOutboxTest {
         assertNotNull(sent.optString("original_timestamp", null));
     }
 
+    // ---- POS-20 (6.2.25): a result that went out is watched for 60 s; a drop in that window re-sends it ----
+
+    @Test
+    public void watchedResultIsNotSentAgainWithoutADrop() {
+        PosResultOutbox box = new PosResultOutbox(store, T0);
+        box.watch(approvalUnchecked("flow-W"), T0);
+        assertFalse(box.redeliver(sender, T0 + 5_000));
+        assertTrue(wire.isEmpty());
+    }
+
+    @Test
+    public void dropInsideTheWatchWindowSendsItAgainOnTheReconnect() throws Exception {
+        // the 2026-11-03 store shape: the socket was cut silently, the approval went into it, the cut showed later
+        PosResultOutbox box = new PosResultOutbox(store, T0);
+        box.watch(approval("flow-W"), T0);
+        assertTrue(box.onDropped(T0 + 30_000));
+        assertTrue(box.redeliver(sender, T0 + 32_000));
+        JSONObject sent = new JSONObject(wire.get(0));
+        assertEquals("flow-W", sent.getString("flow_id"));
+        assertTrue(sent.getBoolean("redelivery"));
+    }
+
+    @Test
+    public void dropAtTheEdgeOfTheWindowStillCounts() {
+        PosResultOutbox box = new PosResultOutbox(store, T0);
+        box.watch(approvalUnchecked("flow-W"), T0);
+        assertTrue(box.onDropped(T0 + PosResultOutbox.WATCH_MILLIS));
+    }
+
+    @Test
+    public void dropAfterTheWatchWindowForgetsIt() {
+        PosResultOutbox box = new PosResultOutbox(store, T0);
+        box.watch(approvalUnchecked("flow-W"), T0);
+        assertFalse(box.onDropped(T0 + PosResultOutbox.WATCH_MILLIS + 1));
+        assertFalse(box.redeliver(sender, T0 + 70_000));
+        assertNull(box.heldFlowId());
+        assertNull(store.json);
+    }
+
+    @Test
+    public void aSecondDropDoesNotRestartAnything() {
+        PosResultOutbox box = new PosResultOutbox(store, T0);
+        box.watch(approvalUnchecked("flow-W"), T0);
+        assertTrue(box.onDropped(T0 + 10_000));
+        assertFalse(box.onDropped(T0 + 20_000));   // already due; it goes out on the next reconnect
+        assertEquals("flow-W", box.heldFlowId());
+    }
+
+    @Test
+    public void heldResultIsNotTurnedIntoAWatchByADrop() {
+        PosResultOutbox box = new PosResultOutbox(store, T0);
+        box.hold(approvalUnchecked("flow-H"), T0);
+        assertFalse(box.onDropped(T0 + 1_000));
+        assertTrue(box.redeliver(sender, T0 + 2_000));
+    }
+
+    @Test
+    public void watchedResultSurvivesARestartInsideTheWindowAndIsSentAgain() {
+        new PosResultOutbox(store, T0).watch(approvalUnchecked("flow-W"), T0);
+        PosResultOutbox after = new PosResultOutbox(store, T0 + 20_000);   // the restart closed its socket
+        assertTrue(after.redeliver(sender, T0 + 22_000));
+    }
+
+    @Test
+    public void watchedResultFoundAfterTheWindowAtRestartIsForgotten() {
+        new PosResultOutbox(store, T0).watch(approvalUnchecked("flow-W"), T0);
+        PosResultOutbox after = new PosResultOutbox(store, T0 + PosResultOutbox.WATCH_MILLIS + 1);
+        assertNull(after.heldFlowId());
+        assertFalse(after.redeliver(sender, T0 + 70_000));
+    }
+
+    @Test
+    public void newerResultReplacesAWatchedOne() {
+        PosResultOutbox box = new PosResultOutbox(store, T0);
+        box.watch(approvalUnchecked("flow-1"), T0);
+        box.watch(approvalUnchecked("flow-2"), T0 + 5_000);
+        assertTrue(box.onDropped(T0 + 6_000));
+        assertEquals("flow-2", box.heldFlowId());
+    }
+
+    @Test
+    public void sendsSoFarCountsOnlyRedeliveriesThatWentOut() {
+        PosResultOutbox box = new PosResultOutbox(store, T0);
+        box.watch(approvalUnchecked("flow-W"), T0);
+        box.onDropped(T0 + 30_000);
+        assertEquals(0, box.heldSends());
+        linkUp = false;
+        box.redeliver(sender, T0 + 31_000);
+        assertEquals(0, box.heldSends());
+        linkUp = true;
+        box.redeliver(sender, T0 + 32_000);
+        assertEquals(1, box.heldSends());   // later sends must not re-judge what the clerk sees
+    }
+
+    private static PosEnvelope approvalUnchecked(String flowId) {
+        try { return approval(flowId); } catch (Exception e) { throw new AssertionError(e); }
+    }
+
     static final class MemoryStore implements PosResultOutbox.Store {
         String json;
         @Override public String load() { return json; }
