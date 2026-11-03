@@ -54,6 +54,9 @@ public class Fragment_page_receipt extends Fragment {
     /** TNDR-01 (6.2.20): with the merchant block on screen the clerk needs time to key the tender into the POS. */
     private static final int TENDER_TIMEOUT_MS = 60000;
     private boolean tenderShown = false;
+    /** POS-17 (6.2.24): "the register may not have received this result"; gone when it has. */
+    private TextView txvRegisterNotice;
+    private boolean registerNoticeShown = false;
 
     @Nullable
     @Override
@@ -118,6 +121,7 @@ public class Fragment_page_receipt extends Fragment {
         txvRefNumberLabel = view.findViewById(R.id.txvRefNumberLabel);
         txvRefNumber = view.findViewById(R.id.txvRefNumber);
         txvResponseMessage = view.findViewById(R.id.txvResponseMessage);
+        txvRegisterNotice = view.findViewById(R.id.txvRegisterNotice);
 
         // Buttons
         btnPrintReceipt = view.findViewById(R.id.btnPrintReceipt);
@@ -272,6 +276,9 @@ public class Fragment_page_receipt extends Fragment {
         // Change Due below them. While it is shown the screen stays 60 s instead of 30 (startAutoTimeout).
         tenderShown = !isBalanceInquiry && TenderSummary.applies(GlobalPara.atmAmounts, isSuccess, GlobalPara.atmRegisterSale);
         showTenderBlock(tenderShown ? TenderSummary.of(GlobalPara.atmAmounts) : null);
+
+        // POS-17 (6.2.24): a register transaction whose result may not have reached the register
+        showRegisterNotice();
 
         // Display card info
         String cardInfo = getCardInfo();
@@ -687,6 +694,38 @@ public class Fragment_page_receipt extends Fragment {
     }
 
     /** TNDR-01: shows the merchant rows with their figures, or hides them all (null). */
+    /**
+     * POS-17 (6.2.24): shows the clerk's notice when the register may not have this result (the reply
+     * could not be sent, or went out after a reconnect past the proxy's grace), with the outcome and
+     * the reference, and keeps the screen up 60 s. Walk-ups never have a record. MainActivity redraws
+     * the page when the record changes (a redelivery the register's call was still waiting for).
+     */
+    private void showRegisterNotice() {
+        if (txvRegisterNotice == null) return;
+        String notice = castech.emvtxn.pos.PosRegisterDelivery.currentNotice();
+        registerNoticeShown = notice != null;
+        if (registerNoticeShown) {
+            Log.w(TAG, "register notice shown: " + notice.replace('\n', ' '));
+            txvRegisterNotice.setText(notice);
+            txvRegisterNotice.setVisibility(View.VISIBLE);
+        } else {
+            txvRegisterNotice.setVisibility(View.GONE);
+        }
+    }
+
+    /** POS-17: redraw only the notice (the register record changed); any thread. */
+    public void refreshRegisterNotice() {
+        if (view == null || !hasTransactionDataToDisplay()) return;
+        view.post(() -> {
+            boolean wasShown = registerNoticeShown;
+            showRegisterNotice();
+            if (!wasShown && registerNoticeShown && autoTimeoutRunnable != null) {
+                stopAutoTimeout();       // the screen was already up on 30 s: give the clerk the 60 s
+                startAutoTimeout();
+            }
+        });
+    }
+
     private void showTenderBlock(TenderSummary t) {
         int[] rows = {R.id.txvSaleLabel, R.id.txvSaleAmount, R.id.txvTipLabel, R.id.txvTipAmount, R.id.txvDueLabel,
                 R.id.txvDueAmount, R.id.dividerTender, R.id.txvTenderLabel, R.id.txvTenderAmount, R.id.txvChangeLabel,
@@ -732,7 +771,8 @@ public class Fragment_page_receipt extends Fragment {
                 }
             }
         };
-        autoTimeoutHandler.postDelayed(autoTimeoutRunnable, tenderShown ? TENDER_TIMEOUT_MS : AUTO_TIMEOUT_MS);
+        autoTimeoutHandler.postDelayed(autoTimeoutRunnable,
+                tenderShown || registerNoticeShown ? TENDER_TIMEOUT_MS : AUTO_TIMEOUT_MS);
     }
 
     private void stopAutoTimeout() {

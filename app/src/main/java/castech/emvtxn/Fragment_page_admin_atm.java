@@ -864,6 +864,15 @@ public class Fragment_page_admin_atm extends Fragment {
                     }
                 }
                 sb.append("In use: ").append(transport).append("\n");
+                // ADM-11 (6.2.24): signal and band, so a weak or crowded Wi-Fi spot shows on site
+                if (transport.startsWith("WiFi")) {
+                    android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager)
+                            ctx.getSystemService(Context.WIFI_SERVICE);
+                    android.net.wifi.WifiInfo wi = wm == null ? null : wm.getConnectionInfo();
+                    if (wi != null) {
+                        sb.append(castech.emvtxn.net.WifiDetails.line(wi.getRssi(), wi.getFrequency())).append("\n");
+                    }
+                }
                 // TZ-01: the live zone, so a field tech can confirm the CasHUB time_zone without a cable
                 sb.append("Time zone: ").append(castech.emvtxn.TimeZoneApplier.currentZoneSummary());
                 String tzLast = castech.emvtxn.TimeZoneApplier.lastResult();
@@ -1590,9 +1599,13 @@ public class Fragment_page_admin_atm extends Fragment {
             boolean jwtExpired = posConfig.isJwtExpired();
             int pending = (mainActivity != null && mainActivity.getAtmHostService() != null)
                     ? mainActivity.getAtmHostService().getPendingReversalCount() : 0;
+            // POS-18 (6.2.24): the drops this terminal saw, so a cycling link shows without proxy logs
+            String drops = castech.emvtxn.pos.PosLinkStats.get().snapshot(System.currentTimeMillis())
+                    .summary(java.util.TimeZone.getDefault());
             txvPosStatus.setText("POS state: " + state
                     + " | JWT: " + (jwtExpired ? "expired/missing" : "cached")
-                    + " | pending reversals: " + pending);
+                    + " | pending reversals: " + pending
+                    + "\n" + drops);
         }
     }
 

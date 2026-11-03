@@ -173,6 +173,29 @@ Registration error codes:
 | `invalid_response`       | Logged. Terminal reconnects with backoff.                   |
 | `timeout`                | Logged. Terminal reconnects with backoff.                   |
 
+### 4.4 A drop during a transaction (6.2.24+, with the proxy's reconnect grace)
+
+- The proxy keeps a register's request open for 15 s after the terminal's socket drops and matches a
+  response for that `flow_id` arriving on the next connection of the same TSN (proxy release 2026-11).
+  Past the grace the register gets `503 terminal_disconnected_during_tx`; the proxy still records the
+  late result on its transaction row.
+- A final `sale` / `balance_inquiry` response the terminal cannot send (socket down) is held and sent
+  again after each successful connect, unchanged apart from a fresh `timestamp` and two top-level
+  fields:
+
+  ```json
+  { "type": "response", "flow_id": "<the request's flow_id>", "timestamp": "...",
+    "redelivery": true, "original_timestamp": "<when the result was first produced>",
+    "resource": { ...same as the first send... } }
+  ```
+
+  At most 3 sends, none after 10 minutes. An `event_ack` with the same `flow_id` stops it early (the
+  proxy does not send one for responses today). A duplicate is a no-op on the proxy side.
+- A deliberate close by the terminal is code 1000 with a reason: `terminal app closing`,
+  `terminal host settings changed, reconnecting`, `terminal POS settings changed, reconnecting`,
+  `client stopped`; `ack closing` answers a close from the proxy, `superseded` closes a socket the
+  terminal replaced.
+
 ## 5. Commands (proxy → terminal request, terminal → proxy response)
 
 ### 5.1 Supported commands
@@ -516,7 +539,7 @@ an unknown outcome, exactly like a caller-side timeout — query before retrying
   go through normal versioning (semver) and the path prefix bumps:
   `/castle/v2/...`.
 - Adding new optional response fields is non-breaking. Added so far: `surcharge`/`total_cents` on the
-  approved sale (6.2.8), `tip_cents`/`cash_back_cents` (6.2.14, 2026-10-08).
+  approved sale (6.2.8), `tip_cents`/`cash_back_cents` (6.2.14, 2026-10-08). Top-level `redelivery`/`original_timestamp` on a redelivered response (6.2.24).
 - Adding new commands is non-breaking (terminals can return `not_supported`).
 - Renaming/removing fields, changing field types, or removing commands
   is breaking — bump the version path.

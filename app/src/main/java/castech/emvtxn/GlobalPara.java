@@ -272,6 +272,9 @@ public class GlobalPara
 	public static void resetATMTransactionState() {
 		android.util.Log.d("GlobalPara", "resetATMTransactionState() called");
 
+		// POS-17 (6.2.24): the "register may not have this result" notice belongs to one transaction
+		castech.emvtxn.pos.PosRegisterDelivery.clear();
+
 		// Reset amount selection
 		clearAmounts();
 

@@ -24,20 +24,46 @@ public final class PosTransactionExecutor implements PosCommandDispatcher.Transa
 
     private final PosTerminalGateway gateway;
     private final PosCommandDispatcher.ResponseSender sender;
+    private final Delivery delivery;
+
+    /**
+     * POS-17 / POS-19 (6.2.24): what the executor needs to know whether the register can have got a
+     * final result. {@link #connectionEpoch} changes on every reconnect ({@link PosLinkStats});
+     * {@link #hold} keeps a result that could not be sent for redelivery ({@link PosResultOutbox}).
+     */
+    public interface Delivery {
+        int connectionEpoch();
+        long millisSinceLastDrop();
+        void hold(PosEnvelope env);
+    }
+
+    private static final Delivery NO_DELIVERY = new Delivery() {
+        @Override public int connectionEpoch() { return 0; }
+        @Override public long millisSinceLastDrop() { return Long.MAX_VALUE; }
+        @Override public void hold(PosEnvelope env) {}
+    };
 
     public PosTransactionExecutor(PosTerminalGateway gateway,
                                    PosCommandDispatcher.ResponseSender sender) {
-        if (gateway == null || sender == null) {
-            throw new IllegalArgumentException("gateway and sender required");
+        this(gateway, sender, NO_DELIVERY);
+    }
+
+    public PosTransactionExecutor(PosTerminalGateway gateway,
+                                   PosCommandDispatcher.ResponseSender sender,
+                                   Delivery delivery) {
+        if (gateway == null || sender == null || delivery == null) {
+            throw new IllegalArgumentException("gateway, sender and delivery required");
         }
         this.gateway = gateway;
         this.sender = sender;
+        this.delivery = delivery;
     }
 
     // ---- TransactionHandler ---------------------------------------------------
 
     @Override
     public void onSale(String flowId, JSONObject resource) {
+        PosRegisterDelivery.clear();   // POS-17: the notice belongs to the transaction on screen
         if (!checkReady(flowId)) return;
 
         long amount;
@@ -78,6 +104,7 @@ public final class PosTransactionExecutor implements PosCommandDispatcher.Transa
 
     @Override
     public void onBalanceInquiry(String flowId, JSONObject resource) {
+        PosRegisterDelivery.clear();
         if (!checkReady(flowId)) return;
 
         String accountType = normalizeAccountType(resource.optString(PosWire.TXN_ACCOUNT_TYPE, "checking"));
@@ -166,14 +193,39 @@ public final class PosTransactionExecutor implements PosCommandDispatcher.Transa
      * was handed to a live socket; a false return used to be ignored everywhere,
      * so a reply lost to a proxy reconnect left no trace while the register timed out.
      */
-    private void reply(String flowId, String outcome, PosEnvelope env) {
+    private boolean reply(String flowId, String outcome, PosEnvelope env) {
         boolean sent = sender.send(env);
         if (sent) {
             Log.d(TAG, "POS flow=" + flowId + " → " + outcome);
         } else {
             Log.w(TAG, "POS flow=" + flowId + " → " + outcome
-                    + " — NOT SENT (proxy connection down); the register will time out");
+                    + " — NOT SENT (proxy connection down)");
         }
+        return sent;
+    }
+
+    /**
+     * POS-17 / POS-19 (6.2.24): the final result of a register sale or balance inquiry. Sent like any
+     * reply; then classified against the connection the request came in on. Not sent: held for
+     * redelivery after the reconnect. Sent after a reconnect: the proxy may already have told the
+     * register "terminal disconnected" (2026-11-02). Either way the approval screen tells the clerk.
+     */
+    private void replyFinal(String flowId, int requestEpoch, String outcome, PosEnvelope env,
+                            boolean approved, String referenceNumber) {
+        boolean sent = reply(flowId, outcome, env);
+        int replyEpoch = delivery.connectionEpoch();
+        long sinceDrop = delivery.millisSinceLastDrop();
+        PosRegisterDelivery.Status status = PosRegisterDelivery.classify(sent, requestEpoch, replyEpoch, sinceDrop);
+        if (status == PosRegisterDelivery.Status.HELD) {
+            delivery.hold(env);
+        } else if (requestEpoch != replyEpoch) {
+            Log.w(TAG, "POS flow=" + flowId + " reply crossed a reconnect (request on connection "
+                    + requestEpoch + ", reply on " + replyEpoch + ", " + (sinceDrop / 1000) + " s after the drop) - "
+                    + (status == PosRegisterDelivery.Status.DELIVERED
+                        ? "inside the proxy's reconnect grace"
+                        : "past the proxy's reconnect grace; the register may already have an error"));
+        }
+        PosRegisterDelivery.publish(new PosRegisterDelivery.Record(flowId, status, approved, referenceNumber));
     }
 
     /**
@@ -205,11 +257,14 @@ public final class PosTransactionExecutor implements PosCommandDispatcher.Transa
         private final String flowId;
         private final long amountCents;
         private final long surchargeCents;
+        /** The connection the register's request came in on (POS-17). */
+        private final int requestEpoch;
 
         TxnBridge(String flowId, long amountCents, long surchargeCents) {
             this.flowId = flowId;
             this.amountCents = amountCents;
             this.surchargeCents = surchargeCents;
+            this.requestEpoch = delivery.connectionEpoch();
         }
 
         @Override
@@ -235,10 +290,10 @@ public final class PosTransactionExecutor implements PosCommandDispatcher.Transa
                     resource.put(PosWire.RSP_CASH_BACK_CENTS, r.cashBackCents);
                 }
             } catch (JSONException ignored) {}
-            reply(flowId, "approved rc=" + r.responseCode + " rrn=" + r.referenceNumber
+            replyFinal(flowId, requestEpoch, "approved rc=" + r.responseCode + " rrn=" + r.referenceNumber
                     + " amt=" + amountCents + " surcharge=" + r.surchargeCents
                     + " tip=" + r.tipCents + " cashBack=" + r.cashBackCents,
-                    PosEnvelope.response(flowId, resource, null));
+                    PosEnvelope.response(flowId, resource, null), true, r.referenceNumber);
         }
 
         @Override
@@ -250,13 +305,14 @@ public final class PosTransactionExecutor implements PosCommandDispatcher.Transa
                 resource.put(PosWire.RSP_DISPLAY_MESSAGE, responseMessage == null ? "" : responseMessage);
                 resource.put(PosWire.RSP_RETAIN_CARD, retainCard);
             } catch (JSONException ignored) {}
-            reply(flowId, "declined rc=" + responseCode + " (" + responseMessage + ")",
-                    PosEnvelope.response(flowId, resource, null));
+            replyFinal(flowId, requestEpoch, "declined rc=" + responseCode + " (" + responseMessage + ")",
+                    PosEnvelope.response(flowId, resource, null), false, "");
         }
 
         @Override
         public void onError(String code, String message) {
-            sendErrorEnvelope(flowId, code, message);
+            replyFinal(flowId, requestEpoch, "error " + code + " (" + message + ")",
+                    PosEnvelope.response(flowId, null, PosEnvelope.errorBlock(code, message)), false, "");
         }
     }
 }

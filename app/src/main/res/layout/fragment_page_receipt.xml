@@ -89,6 +89,28 @@
 
     </LinearLayout>
 
+    <!-- POS-17 (6.2.24): a register sale whose result the register may not have received (the
+         reply could not be sent, or went out after a reconnect). Says the outcome and the
+         reference so the clerk does not run the sale again. Gone otherwise. -->
+    <TextView
+        android:id="@+id/txvRegisterNotice"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:layout_marginStart="16dp"
+        android:layout_marginEnd="16dp"
+        android:padding="10dp"
+        android:background="#FFF3E0"
+        android:text=""
+        android:textSize="15sp"
+        android:textStyle="bold"
+        android:textColor="#E65100"
+        android:gravity="center"
+        android:visibility="gone"
+        app:layout_constraintTop_toBottomOf="@+id/layoutDeclineReason"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"/>
+
     <!-- Transaction Summary Card. 6.2.20: sits between the title and the buttons; wraps when it
          fits and scrolls when it does not (declined box, tender rows, auth and ref), so no row can
          ever hide under the buttons. -->
@@ -105,7 +127,7 @@
         android:scrollbars="vertical"
         app:layout_constrainedHeight="true"
         app:layout_constraintVertical_bias="0"
-        app:layout_constraintTop_toBottomOf="@+id/layoutDeclineReason"
+        app:layout_constraintTop_toBottomOf="@+id/txvRegisterNotice"
         app:layout_constraintBottom_toTopOf="@+id/btnPrintReceipt"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintEnd_toEndOf="parent">

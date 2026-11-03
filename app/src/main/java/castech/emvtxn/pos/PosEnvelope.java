@@ -45,6 +45,10 @@ public final class PosEnvelope {
     public static final String F_TIMESTAMP = "timestamp";
     public static final String F_RESOURCE  = "resource";
     public static final String F_ERROR     = "error";
+    /** POS-19 (6.2.24): top-level marker on a final response sent again after a reconnect. */
+    public static final String F_REDELIVERY = "redelivery";
+    /** POS-19: when the redelivered response was first produced (its original {@code timestamp}). */
+    public static final String F_ORIGINAL_TIMESTAMP = "original_timestamp";
 
     public static final String F_ERROR_CODE    = "code";
     public static final String F_ERROR_MESSAGE = "message";
@@ -56,14 +60,22 @@ public final class PosEnvelope {
     private final String timestamp;
     private final JSONObject resource;
     private final JSONObject error;
+    /** POS-19: null on every envelope except a redelivery, where it is the first send's timestamp. */
+    private final String originalTimestamp;
 
     private PosEnvelope(String type, String flowId, String timestamp,
                         JSONObject resource, JSONObject error) {
+        this(type, flowId, timestamp, resource, error, null);
+    }
+
+    private PosEnvelope(String type, String flowId, String timestamp,
+                        JSONObject resource, JSONObject error, String originalTimestamp) {
         this.type = type;
         this.flowId = flowId;
         this.timestamp = timestamp;
         this.resource = resource;
         this.error = error;
+        this.originalTimestamp = originalTimestamp;
     }
 
     // ---- Accessors ------------------------------------------------------------
@@ -79,6 +91,18 @@ public final class PosEnvelope {
     public boolean isEvent()     { return TYPE_EVENT.equals(type); }
     public boolean isEventAck()  { return TYPE_EVENT_ACK.equals(type); }
     public boolean hasError()    { return error != null; }
+    public boolean isRedelivery() { return originalTimestamp != null; }
+    public String getOriginalTimestamp() { return originalTimestamp; }
+
+    /**
+     * POS-19 (6.2.24): this response sent again after a reconnect. Same type, flow_id, resource and
+     * error; a fresh timestamp, {@code "redelivery": true} and the first send's timestamp as
+     * {@code original_timestamp}.
+     */
+    public PosEnvelope asRedelivery() {
+        return new PosEnvelope(type, flowId, nowIso(), resource, error,
+                originalTimestamp != null ? originalTimestamp : timestamp);
+    }
 
     // ---- Factories ------------------------------------------------------------
 

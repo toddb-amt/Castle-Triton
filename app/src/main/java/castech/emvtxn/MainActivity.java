@@ -397,7 +397,7 @@ public class MainActivity extends AppCompatActivity {
         DebugReceiptPreview.unregister(this);
         if (posOrchestrator != null) {
             Log.d(TAG, "onDestroy: stopping POS orchestrator");
-            try { posOrchestrator.stop(); } catch (Exception e) {
+            try { posOrchestrator.stop("terminal app closing"); } catch (Exception e) {
                 Log.w(TAG, "Error stopping POS orchestrator: " + e.getMessage());
             }
             posOrchestrator = null;
@@ -938,7 +938,7 @@ public class MainActivity extends AppCompatActivity {
                 if (posOrchestrator != null) {
                     Log.d(TAG, "Stopping POS orchestrator — host service is being rebuilt");
                     try {
-                        posOrchestrator.stop();
+                        posOrchestrator.stop("terminal host settings changed, reconnecting");
                     } catch (Exception e) {
                         Log.w(TAG, "POS orchestrator stop failed: " + e.getMessage());
                     }
@@ -1293,6 +1293,12 @@ public class MainActivity extends AppCompatActivity {
         posOrchestrator = new castech.emvtxn.pos.PosOrchestrator(
                 this, posConfig, atmHostService, uiBridge,
                 terminalSerial, appVersion, deviceModel);
+        // POS-17 (6.2.24): the approval screen's register notice follows the delivery record
+        castech.emvtxn.pos.PosRegisterDelivery.setListener(() -> {
+            SectionsPagerAdapter adapter = mSectionsPagerAdapter;
+            Fragment_page_receipt receipt = adapter == null ? null : adapter.getReceiptFragment();
+            if (receipt != null) receipt.refreshRegisterNotice();
+        });
         posOrchestrator.start();
         Log.d(TAG, "POS orchestrator started — state=" + posOrchestrator.getState());
     }
@@ -1388,7 +1394,7 @@ public class MainActivity extends AppCompatActivity {
         if (posOrchestrator != null) {
             Log.w(TAG, "Stopping POS orchestrator — POS settings changed via CasHUB");
             try {
-                posOrchestrator.stop();
+                posOrchestrator.stop("terminal POS settings changed, reconnecting");
             } catch (Exception e) {
                 Log.w(TAG, "POS orchestrator stop failed: " + e.getMessage());
             }
