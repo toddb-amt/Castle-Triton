@@ -179,9 +179,15 @@ public final class PosTransactionExecutor implements PosCommandDispatcher.Transa
     private boolean checkReady(String flowId) {
         if (gateway.isReady()) return true;
         String reason = gateway.getNotReadyReason();
-        String code = reason != null && reason.toLowerCase().contains("key")
-                ? PosWire.ERR_KEY_NOT_LOADED : PosWire.ERR_HOST_UNREACHABLE;
-        sendErrorEnvelope(flowId, code, reason == null || reason.isEmpty() ? "terminal not ready" : reason);
+        String message = reason == null || reason.isEmpty() ? "terminal not ready" : reason;
+        boolean forKey = reason != null && reason.toLowerCase().contains("key");
+        if (forKey) {
+            // KEY-01: start the download now so the register's retry finds a key.
+            gateway.requestKeyDownload();
+            message += "; retry in about a minute";
+        }
+        sendErrorEnvelope(flowId, forKey ? PosWire.ERR_KEY_NOT_LOADED : PosWire.ERR_HOST_UNREACHABLE,
+                message);
         return false;
     }
 

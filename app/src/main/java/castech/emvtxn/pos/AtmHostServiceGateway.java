@@ -64,19 +64,27 @@ public final class AtmHostServiceGateway implements PosTerminalGateway {
         // every POS-driven transaction on a healthy terminal. The transaction path
         // dials on demand in both keep-alive modes; a real connectivity failure
         // surfaces from the transaction itself as host_unreachable.
-        return hostService.isInitialized()
-            && hostService.hasValidWorkingKey()
-            && !hostService.isTransactionInProgress()
-            && !GlobalPara.atmTransactionInProgress;
+        return getNotReadyReason().isEmpty();
+    }
+
+    /**
+     * KEY-01: the walk-up key test (a key is loaded), not the 4-hour clock; a running
+     * key download blocks the request. See {@link PosReadiness}.
+     */
+    @Override
+    public String getNotReadyReason() {
+        boolean initialized = hostService.isInitialized();
+        return PosReadiness.notReadyReason(
+                initialized,
+                initialized && hostService.hasWorkingKeys(),
+                initialized && hostService.isKeyDownloadInProgress(),
+                initialized && hostService.isTransactionInProgress(),
+                GlobalPara.atmTransactionInProgress);
     }
 
     @Override
-    public String getNotReadyReason() {
-        if (!hostService.isInitialized())          return "host service not initialized";
-        if (!hostService.hasValidWorkingKey())     return "no working key loaded";
-        if (hostService.isTransactionInProgress()) return "transaction in progress";
-        if (GlobalPara.atmTransactionInProgress)   return "customer transaction in progress";
-        return "";
+    public void requestKeyDownload() {
+        hostService.requestKeyDownloadIfMissing();
     }
 
     @Override

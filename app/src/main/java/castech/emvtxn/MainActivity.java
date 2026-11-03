@@ -6178,7 +6178,10 @@ public class MainActivity extends AppCompatActivity {
         if (isDukptBuild()) {
             return true;  // hardware-injected PIN key, no working-key download
         }
-        return atmHostService != null && atmHostService.hasWorkingKeys();
+        // KEY-03: also wait out a running key download (startup, the idle key watch, a
+        // 76 re-key) so the sale never shares the host connection with a Type 88.
+        return atmHostService != null && atmHostService.hasWorkingKeys()
+                && !atmHostService.isKeyDownloadInProgress();
     }
 
     private boolean requestATMPin() {

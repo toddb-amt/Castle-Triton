@@ -485,7 +485,7 @@ Sent in the `error.code` field. Stable identifiers — never localized; pair wit
 | `not_supported`       | Command exists in the protocol but this terminal doesn't implement it |
 | `terminal_busy`       | Another transaction is in progress                               |
 | `host_unreachable`    | Cannot reach the card processor (TLS, timeout, conn refused)     |
-| `key_not_loaded`      | No working PIN encryption key — operator must initialize keys    |
+| `key_not_loaded`      | No working PIN key yet, or a key download is running. From 6.2.26 the terminal starts the download itself; retry in about a minute |
 | `timeout`             | Operation exceeded its time budget                               |
 | `card_read_failed`    | Card insertion/swipe/tap failed                                  |
 | `pin_entry_failed`    | PIN pad collection failed                                        |

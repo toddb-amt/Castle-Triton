@@ -9,6 +9,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * ATM Transaction Manager
@@ -799,7 +800,49 @@ public class AtmTransactionManager {
      * Downloads working keys from the host (async).
      */
     public void downloadKeys() {
-        requestConfiguration(HyosungProtocol.CONFIG_KEY_ONLY);
+        renewKeyInBackground("downloadKeys");
+    }
+
+    /**
+     * Key downloads running or waiting for {@link #keyDownloadLock}. Static like the lock:
+     * one process, one host. Read by the readiness checks (walk-up and register) so no
+     * sale shares the host connection with a Type 88 (KEY-03).
+     */
+    private static final AtomicInteger keyDownloadsActive = new AtomicInteger();
+
+    public static boolean isKeyDownloadRunning() {
+        return keyDownloadsActive.get() > 0;
+    }
+
+    /**
+     * The RC-76 / Field 11 re-key (HOST-05). It used to run {@code requestConfiguration}:
+     * outside {@link #keyDownloadLock} (a second Type 88 could go out beside another
+     * download, and every 88 rotates the host key) and reporting failure through
+     * {@code notifyError}, which released a waiting customer's transaction latch. It now
+     * goes through {@link #downloadKeysSync()} and only logs. It stays on the transaction
+     * executor, queued behind the transaction that got the 76, so the two never share the
+     * host connection; it counts as a running download from the moment it is queued, so
+     * the readiness checks hold the next sale until it is done.
+     */
+    public void renewKeyInBackground(final String why) {
+        keyDownloadsActive.incrementAndGet();
+        try {
+            executor.execute(() -> {
+                Log.d(TAG, "Key renewal (" + why + ") starting");
+                try {
+                    downloadKeysSync();
+                    Log.d(TAG, "Key renewal (" + why + ") done: "
+                            + (keyManager != null ? keyManager.getKeyStatus() : "no key manager"));
+                } catch (Exception e) {
+                    Log.e(TAG, "Key renewal (" + why + ") failed: " + e.getMessage());
+                } finally {
+                    keyDownloadsActive.decrementAndGet();
+                }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            keyDownloadsActive.decrementAndGet();
+            Log.w(TAG, "Key renewal (" + why + ") skipped: manager shut down");
+        }
     }
 
     /**
@@ -843,6 +886,15 @@ public class AtmTransactionManager {
      * this request is already satisfied and returns without touching the wire.</p>
      */
     public void downloadKeysSync() throws Exception {
+        keyDownloadsActive.incrementAndGet();
+        try {
+            downloadKeysSyncLocked();
+        } finally {
+            keyDownloadsActive.decrementAndGet();
+        }
+    }
+
+    private void downloadKeysSyncLocked() throws Exception {
         synchronized (keyDownloadLock) {
             long sinceSuccess = System.currentTimeMillis() - lastKeyDownloadSuccessMs;
             if (lastKeyDownloadSuccessMs > 0 && sinceSuccess < KEY_DOWNLOAD_COALESCE_MS
@@ -959,27 +1011,7 @@ public class AtmTransactionManager {
      * or when response code 76 (key sync error) is received.
      */
     public void scheduleKeyRenewal() {
-        executor.execute(new Runnable() {
-            @Override
-            public void run() {
-                Log.d(TAG, "=== Scheduled Key Renewal Starting ===");
-                try {
-                    // Brief delay to allow current transaction to complete
-                    Thread.sleep(1000);
-
-                    downloadKeysSync();
-                    Log.d(TAG, "Scheduled key renewal completed successfully");
-                    notifyProgress("Working key renewed");
-
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    Log.w(TAG, "Key renewal interrupted");
-                } catch (Exception e) {
-                    Log.e(TAG, "Scheduled key renewal failed: " + e.getMessage());
-                    notifyError("Key renewal failed: " + e.getMessage());
-                }
-            }
-        });
+        renewKeyInBackground("host asked for configuration");
     }
 
     /**
@@ -1474,7 +1506,7 @@ public class AtmTransactionManager {
             // Check for key sync
             if (response.requiresKeySync()) {
                 Log.d(TAG, "Key sync required - initiating key download");
-                downloadKeys();
+                renewKeyInBackground("76 key sync");
             }
 
             // Decline = host received and explicitly rejected.
@@ -1507,7 +1539,7 @@ public class AtmTransactionManager {
             // signals "your key doesn't match what host expects" → re-download
             if (response.requiresKeySync()) {
                 Log.w(TAG, "processBalanceInquiryResponse: Key sync required (code 76) - initiating key download");
-                downloadKeys();
+                renewKeyInBackground("76 key sync (BI)");
             }
 
             clearPreSendReversal();

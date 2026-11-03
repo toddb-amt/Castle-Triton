@@ -166,6 +166,7 @@ public class AtmHostService {
 
             initialized = true;
             Log.d(TAG, "ATM Host Service initialized successfully");
+            startKeyWatch();
 
             // Task #10: load operator-overridable reversal config from SharedPreferences
             loadReversalConfigFromPrefs();
@@ -299,7 +300,73 @@ public class AtmHostService {
      * threads onto an already-running download.
      */
     public boolean isKeyDownloadInProgress() {
-        return keyDownloadInProgress;
+        // Also counts a re-key the transaction manager runs by itself (RC-76, Field 11,
+        // openSession), which never set this service's flag (KEY-03).
+        return keyDownloadInProgress || AtmTransactionManager.isKeyDownloadRunning();
+    }
+
+    /**
+     * KEY-01: a register request refused for the key starts the download here, the way
+     * the walk-up readiness gate does; before, nothing fetched a key for a terminal that
+     * only the register used. Never blocks; a loaded key or a running download is a no-op.
+     */
+    public void requestKeyDownloadIfMissing() {
+        if (!initialized || castech.emvtxn.GlobalPara.atmDukptEnabled) return;
+        if (hasWorkingKeys() || isKeyDownloadInProgress()) return;
+        Log.w(TAG, "Register request refused for the key — starting a key download");
+        performStartupKeyRenewal(null);
+    }
+
+    // ---- KEY-02: renew the working key before it expires, while idle ----------
+
+    private ScheduledExecutorService keyWatchScheduler;
+    private volatile long keyWatchLastAttemptMs;
+
+    private synchronized void startKeyWatch() {
+        if (keyWatchScheduler != null) return;
+        keyWatchScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "KeyWatch");
+            t.setDaemon(true);
+            return t;
+        });
+        keyWatchScheduler.scheduleWithFixedDelay(this::keyWatchTick,
+                KeyRenewalPolicy.CHECK_INTERVAL_MS, KeyRenewalPolicy.CHECK_INTERVAL_MS,
+                TimeUnit.MILLISECONDS);
+    }
+
+    private synchronized void stopKeyWatch() {
+        if (keyWatchScheduler != null) {
+            keyWatchScheduler.shutdownNow();
+            keyWatchScheduler = null;
+        }
+    }
+
+    /**
+     * Renews the key in the last {@link KeyRenewalPolicy#RENEW_BEFORE_EXPIRY_MS} of its
+     * 4-hour life so neither a walk-up nor a register sale runs on an old key. Must never
+     * throw: a scheduled task that throws is cancelled for good.
+     */
+    private void keyWatchTick() {
+        try {
+            if (!initialized || castech.emvtxn.GlobalPara.atmDukptEnabled) return;
+            CastleKeyManager km = keyManager;
+            AtmTransactionManager tm = transactionManager;
+            if (km == null || tm == null) return;
+            boolean busy = tm.isTransactionInProgress()
+                    || castech.emvtxn.GlobalPara.atmTransactionInProgress
+                    || processingReversals;
+            long remainingMs = km.getKeyExpiryMinutes() * 60_000L;  // -1 min once expired
+            long now = System.currentTimeMillis();
+            if (!KeyRenewalPolicy.shouldRenew(now, km.isWorkingKeyLoaded(), remainingMs, busy,
+                    isKeyDownloadInProgress(), keyWatchLastAttemptMs)) {
+                return;
+            }
+            keyWatchLastAttemptMs = now;
+            Log.d(TAG, "Key watch: " + km.getKeyStatus() + " — renewing while idle");
+            tm.renewKeyInBackground("key watch, before expiry");
+        } catch (Throwable t) {
+            Log.e(TAG, "Key watch tick failed: " + t.getMessage());
+        }
     }
 
     /**
@@ -1710,6 +1777,7 @@ public class AtmHostService {
      */
     public void shutdown() {
         Log.d(TAG, "Shutting down ATM Host Service");
+        stopKeyWatch();
 
         if (transactionManager != null) {
             transactionManager.shutdown();
