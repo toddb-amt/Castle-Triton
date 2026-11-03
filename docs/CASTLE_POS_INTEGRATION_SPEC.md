@@ -189,8 +189,15 @@ Registration error codes:
     "resource": { ...same as the first send... } }
   ```
 
-  At most 3 sends, none after 10 minutes. An `event_ack` with the same `flow_id` stops it early (the
-  proxy does not send one for responses today). A duplicate is a no-op on the proxy side.
+  At most 3 sends, none after 10 minutes. An `event_ack` with the same `flow_id` stops it early. A
+  duplicate is a no-op on the proxy side.
+- Since the proxy release of 2026-11-03 12:19 UTC (Rev 35) the proxy acks every final `sale` /
+  `balance_inquiry` response it accepts with `{"type": "event_ack", "flow_id": "<same>"}` on the socket
+  that carried it: a response that answers a waiting register call, a redelivery that records a late
+  result (the ack follows the database write, so it can lag a moment), and a duplicate for a flow that is
+  already final. A response for an unknown flow, or another terminal's flow, is never acked. The terminal
+  clears the held or watched result on the ack (and the clerk notice for it); without an ack it falls back
+  to the limits above.
 - From 6.2.25 a response that did go out is also re-sent this way if the socket drops within 60 s
   after it (or the app restarts in that time): a socket cut silently by the network accepts the send
   and loses it. So the proxy can see the same final response twice, the second one marked
