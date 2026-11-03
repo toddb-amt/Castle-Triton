@@ -48,6 +48,64 @@ Template:
 
 ---
 
+## 6.2.24 — 2026-11-02 · register results survive a dropped connection (POS-17, POS-18, POS-19, ADM-11) · base 6.2.23 · versionCode 86
+
+### Highlights
+On 2026-11-02 a register sale was approved while the terminal's connection to the POS proxy dropped
+and came back. The approval reached the proxy a few seconds after it had already told the register
+"terminal disconnected", so the clerk saw an error and the customer was charged. 6.2.24 is the
+terminal half of the fix; the proxy release that waits 15 s across a reconnect is the other half and
+must be live first. No parameter changes.
+
+### What operators and customers will notice
+- When the register may not have received a result, the approval or decline screen shows an amber
+  notice: "The register may not have received this result. This sale is APPROVED (Ref # ...). Do not
+  run it again. Record it on the register as approved." (or "NOT approved. The card was not charged.")
+  The screen then stays 60 s. It shows when the result could not be sent, or was sent more than 10 s
+  after a drop. Walk-up transactions never show it.
+- Admin > POS: a second line, "Drops: N today, M since start · last MM/dd HH:mm:ss after S s (reason)".
+  Counts restart with the app.
+- Admin > Network: "Wi-Fi signal: -70 dBm (fair) · 5 GHz · channel 36" under "In use: WiFi".
+
+### Fixes
+- **POS:** a result produced while the proxy link was down was sent once, failed, and was lost; the
+  register timed out. It is now kept (in a file, so an app restart does not lose it) and sent again
+  after each reconnect, same `flow_id`, marked `"redelivery": true` with `original_timestamp`; at
+  most 3 sends within 10 minutes. POS-19.
+- **POS:** nothing on the terminal showed that its proxy link kept dropping (the incident unit dropped
+  about 1000 times a day). The terminal now counts drops and records the close code; deliberate
+  closes tell the proxy why (code 1000 with a reason). POS-18.
+- **POS:** the clerk could not tell that the register had the wrong answer. POS-17 (notice above).
+- **Admin:** no Wi-Fi signal or band on the Network card. ADM-11.
+
+### Known issues and deferred
+- Depends on the proxy release with reconnect grace (built and replayed by the proxy team
+  2026-11-02, deploy in the owner's next off-hours window). Before it, the proxy discards a late
+  reply and the 10 s rule under-warns: install 6.2.24 after the proxy release.
+- The proxy does not acknowledge responses, so a redelivered result is sent once per reconnect
+  rather than until confirmed. A response ack is a candidate for a later proxy release; the terminal
+  already clears its outbox on an `event_ack` for the flow.
+- Drop counts are not in the journal or the MyView push yet (needs a journal schema change).
+- The field unit whose Wi-Fi link drops on 60 s multiples is still being investigated on site.
+
+### Verification
+- Unit: `PosLinkStatsTest` 8, `PosRegisterDeliveryTest` 11, `PosResultOutboxTest` 11,
+  `PosTransactionExecutorDeliveryTest` 9, `WifiDetailsTest` 4. Suite: see the build info.
+- Proxy side: the proxy team replayed the incident against their built image with this release's
+  redelivery envelope (12/12 checks; a response on the next connection inside the grace returned 200
+  approved to the POS caller).
+- Bench (2026-11-02): the release-signed APK installed over 6.2.23 as an update (journal, keys,
+  settings kept); the app starts and shows Ver.6.2.24, no crash. The bench unit has POS mode off and
+  runs on LTE, so none of the new screens or the outbox were exercised there.
+- Not exercised yet: the notice on screen, the Admin POS and Wi-Fi lines, and the outbox across a
+  real drop and an app restart.
+
+### Upgrade notes
+- CasHUB plain-install push, after the proxy release is deployed. No new parameter, so no
+  provisioning hand-off.
+
+---
+
 ## 6.2.23 — 2026-10-30 · the amount screen starts empty for every customer (AMT-05) · base 6.2.22 · versionCode 85
 
 ### Highlights
