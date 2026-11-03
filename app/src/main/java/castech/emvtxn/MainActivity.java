@@ -252,6 +252,12 @@ public class MainActivity extends AppCompatActivity {
 
         mViewPager = (ViewPager) findViewById(R.id.container);
         mViewPager.setAdapter(mSectionsPagerAdapter);
+        mViewPager.addOnPageChangeListener(new ViewPager.SimpleOnPageChangeListener() {
+            @Override
+            public void onPageSelected(int position) {
+                GlobalPara.terminalAtRestingPage = GlobalDef.isRestingPage(position);  // KEY-02
+            }
+        });
         mViewPager.setOnTouchListener(new View.OnTouchListener() {
             @Override
             public boolean onTouch(View v, MotionEvent event) {
@@ -3138,7 +3144,12 @@ public class MainActivity extends AppCompatActivity {
         // "please wait", poll until ready and then proceed automatically (bounded).
         if (!isTransactionReady()) {
             if (txnReadyRetryCount < TXN_READY_MAX_RETRIES) {
-                txnReadyRetryCount++;
+                // KEY-03: a running key download is waited out, not counted against the
+                // retry budget; one 88 on a busy MUX can outlast the whole budget, and the
+                // customer was told "not ready" while the key they needed was arriving.
+                if (atmHostService == null || !atmHostService.isKeyDownloadInProgress()) {
+                    txnReadyRetryCount++;
+                }
                 Log.w(TAG, "Transaction not ready — waiting for key download (attempt "
                         + txnReadyRetryCount + "/" + TXN_READY_MAX_RETRIES
                         + ", hostReady=" + isAtmHostServiceReady()

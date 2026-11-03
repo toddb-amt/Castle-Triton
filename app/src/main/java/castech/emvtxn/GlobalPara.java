@@ -263,7 +263,12 @@ public class GlobalPara
 	public static volatile boolean atmBalanceInquiryMode = false;
 
 	// Transaction in progress flag - prevents starting new transaction while one is active
-	public static boolean atmTransactionInProgress = false;
+	public static volatile boolean atmTransactionInProgress = false;
+
+	// KEY-02: true while the pager shows a resting page (GlobalDef.isRestingPage). The idle key
+	// watch renews only then: atmTransactionInProgress is set at card detection, so a customer
+	// on the menu or amount screen looked idle and a renewal could start under them.
+	public static volatile boolean terminalAtRestingPage = true;
 
 	/**
 	 * Reset all ATM transaction state.

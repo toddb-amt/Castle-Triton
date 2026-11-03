@@ -322,6 +322,13 @@ public class AtmHostService {
     private ScheduledExecutorService keyWatchScheduler;
     private volatile long keyWatchLastAttemptMs;
 
+    private boolean keyWatchBusy(AtmTransactionManager tm) {
+        return tm.isTransactionInProgress()
+                || castech.emvtxn.GlobalPara.atmTransactionInProgress
+                || !castech.emvtxn.GlobalPara.terminalAtRestingPage
+                || processingReversals;
+    }
+
     private synchronized void startKeyWatch() {
         if (keyWatchScheduler != null) return;
         keyWatchScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
@@ -352,18 +359,23 @@ public class AtmHostService {
             CastleKeyManager km = keyManager;
             AtmTransactionManager tm = transactionManager;
             if (km == null || tm == null) return;
-            boolean busy = tm.isTransactionInProgress()
-                    || castech.emvtxn.GlobalPara.atmTransactionInProgress
-                    || processingReversals;
             long remainingMs = km.getKeyExpiryMinutes() * 60_000L;  // -1 min once expired
             long now = System.currentTimeMillis();
-            if (!KeyRenewalPolicy.shouldRenew(now, km.isWorkingKeyLoaded(), remainingMs, busy,
-                    isKeyDownloadInProgress(), keyWatchLastAttemptMs)) {
+            if (!KeyRenewalPolicy.shouldRenew(now, km.isWorkingKeyLoaded(), remainingMs,
+                    keyWatchBusy(tm), isKeyDownloadInProgress(), keyWatchLastAttemptMs)) {
                 return;
             }
-            keyWatchLastAttemptMs = now;
-            Log.d(TAG, "Key watch: " + km.getKeyStatus() + " — renewing while idle");
-            tm.renewKeyInBackground("key watch, before expiry");
+            // Claim, then check again: a drain or a customer that started after the first
+            // check either sees the claim or is seen here.
+            AtmTransactionManager.claimKeyDownload();
+            try {
+                if (keyWatchBusy(tm)) return;
+                keyWatchLastAttemptMs = now;
+                Log.d(TAG, "Key watch: " + km.getKeyStatus() + " — renewing while idle");
+                tm.renewKeyInBackground("key watch, before expiry");
+            } finally {
+                AtmTransactionManager.releaseKeyDownloadClaim();
+            }
         } catch (Throwable t) {
             Log.e(TAG, "Key watch tick failed: " + t.getMessage());
         }
@@ -1221,6 +1233,15 @@ public class AtmHostService {
         }
 
         processingReversals = true;
+        // KEY-03: a reversal goes out on the shared host connection from this thread, so it
+        // must not run beside a Type 88 (HOST-07). Claimed first, checked second, the
+        // mirror of the key watch. The retry tick, a network return or the next
+        // transaction starts the drain again.
+        if (isKeyDownloadInProgress()) {
+            processingReversals = false;
+            Log.d(TAG, "drainPendingReversals: key download running, deferring");
+            return new DrainResult(0, 0);
+        }
         Log.d(TAG, "Reversal drain loop starting (includeFailed=" + includeFailed + ")");
         notifyDrainProgress(ReversalProgress.drain("Reversal in progress…"));
         publishReversalBacklog();

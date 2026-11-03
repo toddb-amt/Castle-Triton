@@ -815,6 +815,21 @@ public class AtmTransactionManager {
     }
 
     /**
+     * Marks a key download as about to start, before the caller's last busy check, so a
+     * reversal drain that checks after this sees it (each side claims, then checks the
+     * other). Pair with {@link #releaseKeyDownloadClaim()}.
+     */
+    public static void claimKeyDownload() {
+        keyDownloadsActive.incrementAndGet();
+    }
+
+    public static void releaseKeyDownloadClaim() {
+        keyDownloadsActive.decrementAndGet();
+    }
+
+    private volatile boolean shutDown;
+
+    /**
      * The RC-76 / Field 11 re-key (HOST-05). It used to run {@code requestConfiguration}:
      * outside {@link #keyDownloadLock} (a second Type 88 could go out beside another
      * download, and every 88 rotates the host key) and reporting failure through
@@ -828,6 +843,13 @@ public class AtmTransactionManager {
         keyDownloadsActive.incrementAndGet();
         try {
             executor.execute(() -> {
+                if (shutDown) {
+                    // Settings re-apply rebuilt the service: the new instance decides
+                    // about its own key; an 88 from here would carry the old config/TID.
+                    keyDownloadsActive.decrementAndGet();
+                    Log.d(TAG, "Key renewal (" + why + ") dropped: manager shut down");
+                    return;
+                }
                 Log.d(TAG, "Key renewal (" + why + ") starting");
                 try {
                     downloadKeysSync();
@@ -1624,6 +1646,7 @@ public class AtmTransactionManager {
      * Shuts down the transaction manager.
      */
     public void shutdown() {
+        shutDown = true;
         disconnect();
         executor.shutdown();
     }

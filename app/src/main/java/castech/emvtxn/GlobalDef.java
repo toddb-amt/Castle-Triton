@@ -11,6 +11,11 @@ public class GlobalDef
 	public static final int d_PAGE_SETTING          = 5;  // Admin screen
 	public static final int d_PAGE_TIP              = 6;  // TIP-01: between amount and card (6.2.14)
 
+	/** KEY-02: the screens a terminal rests on with no customer at it (idle, main menu). */
+	public static boolean isRestingPage(int page) {
+		return page == d_PAGE_IDLE || page == d_PAGE_MAIN_MENU;
+	}
+
 	// Account Type page - DISABLED for now (was causing ANR issues)
 	// Re-enable after core flow is stable
 	// public static final int d_PAGE_ACCOUNT_TYPE     = 3;

@@ -184,7 +184,7 @@ public final class PosTransactionExecutor implements PosCommandDispatcher.Transa
         if (forKey) {
             // KEY-01: start the download now so the register's retry finds a key.
             gateway.requestKeyDownload();
-            message += "; retry in about a minute";
+            message += "; key download started, retry in a few minutes";
         }
         sendErrorEnvelope(flowId, forKey ? PosWire.ERR_KEY_NOT_LOADED : PosWire.ERR_HOST_UNREACHABLE,
                 message);
