@@ -57,6 +57,9 @@ connection that was already cut counted as delivered in 6.2.24, so it was not se
 was not warned. 6.2.25 keeps every result for 60 s after it goes out and sends it again if the
 connection drops in that time. No parameter changes, no proxy change.
 
+Includes everything in 6.2.24 (POS-17, POS-18, POS-19, ADM-11), which was in the field for only a
+few minutes; 6.2.25 replaces it. Combined notes: RELEASE-NOTES-6.2.25.txt in the hand-off folder.
+
 ### What operators and customers will notice
 - Nothing new on screen. The amber "The register may not have received this result" notice now also
   appears when a result that had gone out is sent again more than 10 s after a drop.
