@@ -48,6 +48,41 @@ Template:
 
 ---
 
+## 6.2.25 · 2026-11-03 · results sent into a silently cut connection are sent again (POS-20) · base 6.2.24 · versionCode 87
+
+### Highlights
+The proxy's new connection logging showed how the store unit drops: its network cuts the connection
+silently every 2 minutes, with no close message to either side. A result the terminal sent into a
+connection that was already cut counted as delivered in 6.2.24, so it was not sent again and the clerk
+was not warned. 6.2.25 keeps every result for 60 s after it goes out and sends it again if the
+connection drops in that time. No parameter changes, no proxy change.
+
+### What operators and customers will notice
+- Nothing new on screen. The amber "The register may not have received this result" notice now also
+  appears when a result that had gone out is sent again more than 10 s after a drop.
+
+### Fixes
+- **POS:** a result sent just before a silent cut was lost. Every final sale and balance-inquiry result
+  is now watched for 60 s (kept in a file, so an app restart counts as a drop); a drop in that window
+  sends it again after the reconnect, the same way as a result that could not be sent (6.2.24). The
+  proxy ignores a duplicate for a finished transaction and records a late one. POS-20.
+
+### Known issues and deferred
+- The store unit's 2-minute cuts are still being investigated on site (placement and Wi-Fi network).
+- Drop counts are not in the journal or the MyView push yet.
+
+### Verification
+- Unit: `PosResultOutboxTest` 21 (10 new), `PosRegisterDeliveryTest` 14 (3 new),
+  `PosTransactionExecutorDeliveryTest` 11 (2 new). Suite: see the build info.
+- Proxy side: the proxy team confirmed against live prod-34 that a duplicate response for a finalized
+  flow is a no-op and a late one is recorded with no time limit.
+- Not exercised on a terminal.
+
+### Upgrade notes
+- CasHUB plain-install push. No new parameter, so no provisioning hand-off.
+
+---
+
 ## 6.2.24 — 2026-11-02 · register results survive a dropped connection (POS-17, POS-18, POS-19, ADM-11) · base 6.2.23 · versionCode 86
 
 ### Highlights
