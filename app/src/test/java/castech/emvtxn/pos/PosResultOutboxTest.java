@@ -247,6 +247,28 @@ public class PosResultOutboxTest {
         assertEquals(1, box.heldSends());   // later sends must not re-judge what the clerk sees
     }
 
+    @Test
+    public void ackOfAWatchedResultClearsItSoADropDoesNotResendIt() {
+        // proxy contract (ack release, 2026-11-03): every accepted response is acked on the socket that carried it
+        PosResultOutbox box = new PosResultOutbox(store, T0);
+        box.watch(approvalUnchecked("flow-W"), T0);
+        assertTrue(box.onAck("flow-W"));
+        assertFalse(box.onDropped(T0 + 10_000));
+        assertFalse(box.redeliver(sender, T0 + 12_000));
+        assertNull(store.json);
+    }
+
+    @Test
+    public void ackOfARedeliveredResultStopsFurtherSends() {
+        PosResultOutbox box = new PosResultOutbox(store, T0);
+        box.watch(approvalUnchecked("flow-W"), T0);
+        box.onDropped(T0 + 30_000);
+        assertTrue(box.redeliver(sender, T0 + 32_000));
+        assertTrue(box.onAck("flow-W"));
+        assertFalse(box.redeliver(sender, T0 + 160_000));
+        assertEquals(1, wire.size());
+    }
+
     private static PosEnvelope approvalUnchecked(String flowId) {
         try { return approval(flowId); } catch (Exception e) { throw new AssertionError(e); }
     }
