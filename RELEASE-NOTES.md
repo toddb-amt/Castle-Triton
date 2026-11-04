@@ -48,6 +48,58 @@ Template:
 
 ---
 
+## 6.2.26 · 2026-11-04 · the working key is renewed before it runs out (KEY-01, KEY-02, KEY-03, HOST-05) · base 6.2.25 · versionCode 88
+
+### Highlights
+Terminals were refusing register sales with `key_not_loaded`, and walk-up customers were getting a 76
+(key sync) decline. The cause was the same in both: the terminal treats a working key as good for
+4 hours, and nothing renewed it in that time. 6.2.26 renews the key on its own while the terminal is
+idle, in the last 15 minutes before it runs out. A register sale that does find no key now starts the
+download itself and tells the register to retry in a few minutes. No parameter changes, no proxy change.
+
+### What operators and customers will notice
+- Fewer 76 declines and `key_not_loaded` refusals; a terminal left idle overnight has a good key in the
+  morning.
+- A customer who arrives while a key download is running sees "Terminal starting up, please wait" until it
+  finishes (usually seconds; a minute or two on a busy processor link) instead of being declined.
+- The register's `key_not_loaded` message now reads "...; key download started, retry in a few minutes".
+
+### Fixes
+- **Host:** the 4-hour working key was never renewed while the terminal was up, so after 4 hours the
+  next transaction needed a fresh key and a walk-up could decline with 76. An idle key watch (checked
+  every minute) now renews the key in its last 15 minutes, only when the terminal is on the idle or main
+  menu screen with no transaction, reversal or download running, and at most every 5 minutes after a
+  try. KEY-02.
+- **POS:** a register sale was refused with `key_not_loaded` once the 4-hour clock ran out, and nothing
+  fetched a new key, so a register-only terminal refused every sale until a walk-up or a restart. The
+  register now uses the same key test as a walk-up, and a refusal for the key starts a download. KEY-01.
+- **Host:** a transaction could be sent while a key download was using the processor connection.
+  Walk-up and register both wait for any key download (startup, key watch, 76 re-key), and the
+  reversal sender holds off until it finishes. KEY-03.
+- **Host:** the re-key after a 76 decline ran outside the key-download lock and could end the
+  customer's transaction screen early. It now goes through the normal locked download. HOST-05.
+
+### Known issues and deferred
+- A key download still changes the key on the processor side every time; the MUX key-exchange redesign
+  stays deferred.
+- No new log line or counter for renewals in MyView; the terminal's own log shows each one.
+
+### Verification
+- Unit: `PosReadinessTest` 8, `KeyRenewalPolicyTest` 9, `GlobalDefRestingPageTest` 2,
+  `PosTransactionExecutorTest` +2. Suite: see the build info.
+- Bench S1F4 PRO (release-signed build of this code as versionCode 87, Wi-Fi, EFX), 2026-11-03 11:14 to
+  2026-11-04 08:05: startup key download; tap balance inquiry approved with no 76; the key watch renewed
+  the key five times (14:59, 18:44, 22:29, 02:14, 05:59), each loaded on the first try in about 1.5 s;
+  after Castles' 03:36 daily reboot the app kept its still-valid key and skipped a download; no app crash.
+- Not exercised on a terminal: a register sale refused for the key (POS mode off on the bench), a
+  renewal on a busy processor link, a renewal held off while a customer is mid-transaction.
+
+### Upgrade notes
+- CasHUB plain-install push. No new parameter, so no provisioning hand-off. The install completes at
+  the terminal's next reboot.
+
+---
+
 ## 6.2.25 · 2026-11-03 · results sent into a silently cut connection are sent again (POS-20) · base 6.2.24 · versionCode 87
 
 ### Highlights
