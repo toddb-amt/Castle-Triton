@@ -317,7 +317,8 @@ public class AtmHostService {
      */
     public void requestKeyDownloadIfMissing() {
         if (!initialized || castech.emvtxn.GlobalPara.atmDukptEnabled) return;
-        if (hasWorkingKeys() || isKeyDownloadInProgress()) return;
+        if (hasWorkingKeys()
+                || !KeyRenewalPolicy.mayStartDownload(isKeyDownloadInProgress(), isBatchCloseInProgress())) return;
         Log.w(TAG, "Register request refused for the key — starting a key download");
         performStartupKeyRenewal(null);
     }
@@ -397,6 +398,7 @@ public class AtmHostService {
     private static final String AUTO_BATCH_PREFS = "auto_batch";
     private static final String PREF_LAST_DEALT_DAY = "last_dealt_day";
     private static final String PREF_LAST_RESULT = "last_result";
+    private static final String PREF_ARMED_FOR = "armed_for";
 
     /** Prints the automatic close report; true when it came out. Set by MainActivity, which owns the printer. */
     public interface SlipPrinter {
@@ -444,7 +446,18 @@ public class AtmHostService {
             if (time == null || !time.isOn() || tm == null) return;
             SharedPreferences prefs = context.getSharedPreferences(AUTO_BATCH_PREFS, Context.MODE_PRIVATE);
             long now = System.currentTimeMillis();
-            final int day = castech.emvtxn.atm.AutoBatchPolicy.dueCloseDay(now, java.util.TimeZone.getDefault(),
+            java.util.TimeZone zone = java.util.TimeZone.getDefault();
+            // Review I1: on first sight of this time and zone, the close that already passed counts as
+            // dealt with (no mid-day close when the key is first pushed, re-enabled or moved).
+            String armKey = castech.emvtxn.atm.AutoBatchPolicy.armKey(time, zone);
+            if (castech.emvtxn.atm.AutoBatchPolicy.zoneReady(zone) && !armKey.equals(prefs.getString(PREF_ARMED_FOR, null))) {
+                int armed = Math.max(prefs.getInt(PREF_LAST_DEALT_DAY, 0),
+                        castech.emvtxn.atm.AutoBatchPolicy.armDay(now, zone, time));
+                prefs.edit().putInt(PREF_LAST_DEALT_DAY, armed).putString(PREF_ARMED_FOR, armKey).commit();
+                Log.d(TAG, "Auto batch close armed for " + armKey + " (first close after " + armed + ")");
+                return;
+            }
+            final int day = castech.emvtxn.atm.AutoBatchPolicy.dueCloseDay(now, zone,
                     time, prefs.getInt(PREF_LAST_DEALT_DAY, 0));
             if (day == 0) return;
             if (day != autoBatchPendingDay) {
@@ -664,6 +677,19 @@ public class AtmHostService {
         // must not early-return, or a caller is left with no completion callback.
         synchronized (this) {
             keyDownloadInProgress = true;
+        }
+        // BATCH-01 review I2: this 88 runs outside the transaction executor, so it must not go out
+        // beside an automatic batch close's 87 (HOST-07). Flag set first, claim checked second; the
+        // close claims first and checks this flag second. The caller's retry starts it again.
+        if (AtmTransactionManager.isBatchCloseRunning()) {
+            synchronized (this) {
+                keyDownloadInProgress = false;
+            }
+            Log.d(TAG, "Startup key request deferred: automatic batch close running");
+            if (callback != null) {
+                callback.onRenewalFailed("automatic batch close running");
+            }
+            return;
         }
 
         Log.d(TAG, "Startup key request: fresh Type 88 download (no usable key)");

@@ -58,6 +58,20 @@ public final class AutoBatchPolicy {
         return day > lastDealtDay ? day : 0;
     }
 
+    /**
+     * Review I1: when the close is turned on, or its time or zone changes, the most recent scheduled
+     * time that has already passed counts as dealt with, so arming at 14:00 for 23:30 waits for
+     * tonight instead of closing at once. Store it with {@link #armKey}.
+     */
+    public static int armDay(long nowMillis, TimeZone zone, AutoBatchTime time) {
+        return dueCloseDay(nowMillis, zone, time, 0);
+    }
+
+    /** What the arming was done for; a different value means arm again. */
+    public static String armKey(AutoBatchTime time, TimeZone zone) {
+        return time.toParam() + "|" + (zone == null ? "" : zone.getID());
+    }
+
     /** First try at once; later tries {@link #RETRY_GAP_MS} apart, at most {@link #MAX_TRIES} in all. */
     public static boolean mayTryNow(long nowMillis, int triesSoFar, long lastTryMillis) {
         if (triesSoFar == 0) return true;

@@ -106,4 +106,28 @@ public class AutoBatchPolicyTest {
         assertTrue(AutoBatchPolicy.mayTryNow(now, 1, now - 5 * 60_000L));
         assertFalse(AutoBatchPolicy.mayTryNow(now, 3, now - 60 * 60_000L));
     }
+
+    // Review I1: turning the close on (or changing its time or zone) must not fire at once mid-day.
+
+    @Test
+    public void armingMidDayWaitsForTonight() {
+        int armed = AutoBatchPolicy.armDay(ny(2026, 11, 10, 14, 0), NY, T2330);
+        assertEquals(0, AutoBatchPolicy.dueCloseDay(ny(2026, 11, 10, 14, 0), NY, T2330, armed));
+        assertEquals(20261110, AutoBatchPolicy.dueCloseDay(ny(2026, 11, 10, 23, 30), NY, T2330, armed));
+    }
+
+    @Test
+    public void armingAfterTodaysTimeWaitsForTomorrow() {
+        int armed = AutoBatchPolicy.armDay(ny(2026, 11, 10, 23, 45), NY, T2330);
+        assertEquals(0, AutoBatchPolicy.dueCloseDay(ny(2026, 11, 10, 23, 50), NY, T2330, armed));
+        assertEquals(20261111, AutoBatchPolicy.dueCloseDay(ny(2026, 11, 11, 23, 30), NY, T2330, armed));
+    }
+
+    @Test
+    public void armKeyChangesWithTimeOrZone() {
+        String k = AutoBatchPolicy.armKey(T2330, NY);
+        assertEquals(k, AutoBatchPolicy.armKey(AutoBatchTime.parse("23:30"), TimeZone.getTimeZone("America/New_York")));
+        assertFalse(k.equals(AutoBatchPolicy.armKey(AutoBatchTime.parse("01:00"), NY)));
+        assertFalse(k.equals(AutoBatchPolicy.armKey(T2330, TimeZone.getTimeZone("America/Chicago"))));
+    }
 }

@@ -61,6 +61,9 @@ touching the terminal, finds the close report printed in the morning, and can re
 - So a close that slips past midnight (busy until 00:10) still runs at 00:10 as the 10 Nov close, and
   the 11 Nov close still runs at 23:30 that night. A terminal off for three days closes once, as the
   latest missed close, since all those rows are in the one open batch anyway. *(My call.)*
+- Turning it on, or changing its time or the zone, never closes at once: the scheduled time that has
+  already passed counts as dealt with, so pushing 23:30 at 14:00 gives the first close at 23:30 tonight.
+  (Final review I1, 2026-11-10.)
 - A set time just after midnight (00:15) works the same way: the 11 Nov close is due from 00:15 on
   11 Nov.
 - "Free" = everything the 6.2.26 key watch treats as busy is clear (no walk-up in progress, terminal on

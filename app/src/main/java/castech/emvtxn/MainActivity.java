@@ -3171,9 +3171,11 @@ public class MainActivity extends AppCompatActivity {
                 // means a customer's button press starts the fetch the moment it's
                 // possible; guarded so a 120s in-flight download isn't piled on,
                 // and the service-level skip/coalesce dedupes everything else.
+                // BATCH-01 review I2: never beside an automatic batch close's 87 either.
                 if (atmHostService != null && atmHostService.isInitialized()
                         && !atmHostService.hasValidWorkingKey()
-                        && !atmHostService.isKeyDownloadInProgress()) {
+                        && castech.emvtxn.atm.host.KeyRenewalPolicy.mayStartDownload(
+                                atmHostService.isKeyDownloadInProgress(), atmHostService.isBatchCloseInProgress())) {
                     Log.w(TAG, "Readiness gate: no working key and no download running — kicking renewal");
                     performStartupKeyRenewal();
                 }

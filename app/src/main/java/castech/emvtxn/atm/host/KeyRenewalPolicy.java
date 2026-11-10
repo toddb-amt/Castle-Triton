@@ -29,4 +29,13 @@ public final class KeyRenewalPolicy {
         if (remainingMs > RENEW_BEFORE_EXPIRY_MS) return false;
         return lastAttemptMs <= 0 || nowMs - lastAttemptMs >= RETRY_GAP_MS;
     }
+
+    /**
+     * A key download that runs outside the transaction executor (startup, readiness-gate kick,
+     * register refusal) may start only when no other download runs and no automatic batch close
+     * holds the host connection (BATCH-01 review I2: an 88 beside the 87, HOST-07).
+     */
+    public static boolean mayStartDownload(boolean downloadRunning, boolean batchCloseRunning) {
+        return !downloadRunning && !batchCloseRunning;
+    }
 }
