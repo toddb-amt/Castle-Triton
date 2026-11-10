@@ -776,6 +776,7 @@ public class Fragment_page_admin_atm extends Fragment {
                     + (GlobalPara.atmTipRounding == TipRounding.NONE ? "" : "; " + GlobalPara.atmTipRounding.describe()) + ")" : "off")
                     + "  ·  Swipe: " + (GlobalPara.atmSwipeEnabled ? "on" : "off")
                     + "  ·  Receipt: " + (GlobalPara.atmReceiptPrinting ? "on" : "off")
+                    + "\n" + castech.emvtxn.atm.host.AtmHostService.autoBatchStatusLine(getContext())   // BATCH-01
                     + "\nMerchant Admin PIN: " + (pinStore != null && pinStore.isAdminConfigured() ? "from CasHUB" : "NOT pushed")
                     + "  ·  Super PIN: " + superPinLabel(pinStore));
         }

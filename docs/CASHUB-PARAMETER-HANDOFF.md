@@ -10,7 +10,7 @@ changes meaning, this hand-off is part of the release, not a follow-up.
 All of it lives in that repo under `reference/terminal-app/` (read-only inputs on their side):
 
 - Flat copies of the terminal's parameter readers: `CasHubParams`, `KmsConfigStore`, `TipPresets`,
-  `TimeZoneParam`, `NotificationSoundsParam`, `ApnParams`, `ReportingParams`, `AdminPinParams`,
+  `TimeZoneParam`, `NotificationSoundsParam`, `AutoBatchTime`, `ApnParams`, `ReportingParams`, `AdminPinParams`,
   `PosParams`. Refreshed by `tools/provisioning-handoff.sh copy`.
 - `cashub-parameters-example.txt`: one complete example payload, synthetic values only.
 - `CHANGES-<from>-<to>.md`: the hand-off note, one per release that changes the key set, written by
@@ -90,3 +90,4 @@ value('<key>', '<Label>', '<Group>', '<type>', <sortOrder>, { help: '... App <to
 | `CHANGES-6.2.19-6.2.20.md` | `tip_presets`, `notification_sounds` | 2026-10-22 |
 | `CHANGES-6.2.20-6.2.21.md` | `receipt_printing` | 2026-10-28 |
 | `CHANGES-6.2.21-6.2.22.md` | `tip_rounding` | 2026-10-29 |
+| `CHANGES-6.2.26-6.2.27.md` | `auto_batch_time` | 2026-11-10 |

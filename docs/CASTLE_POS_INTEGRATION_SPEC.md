@@ -484,7 +484,7 @@ Sent in the `error.code` field. Stable identifiers — never localized; pair wit
 |-----------------------|------------------------------------------------------------------|
 | `not_supported`       | Command exists in the protocol but this terminal doesn't implement it |
 | `terminal_busy`       | Another transaction is in progress                               |
-| `host_unreachable`    | Cannot reach the card processor (TLS, timeout, conn refused)     |
+| `host_unreachable`    | Cannot reach the card processor (TLS, timeout, conn refused). Also sent, message "transaction in progress", while the terminal's automatic batch close (6.2.27, `auto_batch_time`) holds the processor connection: retry in a minute |
 | `key_not_loaded`      | No working PIN key yet, or a key download is running. From 6.2.26 the terminal starts the download itself; retry in a few minutes (one key download can take 1 to 2 minutes on a busy host) |
 | `timeout`             | Operation exceeded its time budget                               |
 | `card_read_failed`    | Card insertion/swipe/tap failed                                  |

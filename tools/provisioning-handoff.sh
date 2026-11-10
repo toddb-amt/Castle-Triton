@@ -17,11 +17,11 @@ SEED="$PROV/server/src/params/defs-seed.ts"
 MODE="${1:-check}"
 
 # The terminal's parameter readers; the provisioning app keeps flat read-only copies of these.
-READERS=(CasHubParams.java KmsConfigStore.java TipPresets.java TipRounding.java TimeZoneParam.java NotificationSoundsParam.java
+READERS=(CasHubParams.java KmsConfigStore.java TipPresets.java TipRounding.java AutoBatchTime.java TimeZoneParam.java NotificationSoundsParam.java
          net/ApnParams.java reporting/ReportingParams.java admin/AdminPinParams.java pos/PosParams.java)
 # Appliers that declare their keys as `static final String KEY... = "..."` constants.
 APPLIERS=("$SRC/net/ApnParams.java" "$SRC/reporting/ReportingParams.java" "$SRC/admin/AdminPinParams.java"
-          "$SRC/pos/PosParams.java" "$SRC/TimeZoneParam.java" "$SRC/NotificationSoundsParam.java")
+          "$SRC/pos/PosParams.java" "$SRC/TimeZoneParam.java" "$SRC/NotificationSoundsParam.java" "$SRC/AutoBatchTime.java")
 
 [ -d "$REF" ] || { echo "provisioning reference folder not found: $REF (set PROV)"; exit 2; }
 [ -f "$SEED" ] || { echo "provisioning catalogue not found: $SEED"; exit 2; }
