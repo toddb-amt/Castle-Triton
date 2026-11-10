@@ -305,6 +305,11 @@ public class AtmHostService {
         return keyDownloadInProgress || AtmTransactionManager.isKeyDownloadRunning();
     }
 
+    /** BATCH-01: an automatic batch close holds the host connection (walk-up and register wait). */
+    public boolean isBatchCloseInProgress() {
+        return AtmTransactionManager.isBatchCloseRunning();
+    }
+
     /**
      * KEY-01: a register request refused for the key starts the download here, the way
      * the walk-up readiness gate does; before, nothing fetched a key for a terminal that
@@ -322,11 +327,16 @@ public class AtmHostService {
     private ScheduledExecutorService keyWatchScheduler;
     private volatile long keyWatchLastAttemptMs;
 
-    private boolean keyWatchBusy(AtmTransactionManager tm) {
+    /** A customer, a host transaction or a reversal drain is using the terminal or the host connection. */
+    private boolean terminalBusy(AtmTransactionManager tm) {
         return tm.isTransactionInProgress()
                 || castech.emvtxn.GlobalPara.atmTransactionInProgress
                 || !castech.emvtxn.GlobalPara.terminalAtRestingPage
                 || processingReversals;
+    }
+
+    private boolean keyWatchBusy(AtmTransactionManager tm) {
+        return terminalBusy(tm) || AtmTransactionManager.isBatchCloseRunning();
     }
 
     private synchronized void startKeyWatch() {
@@ -336,7 +346,8 @@ public class AtmHostService {
             t.setDaemon(true);
             return t;
         });
-        keyWatchScheduler.scheduleWithFixedDelay(this::keyWatchTick,
+        // BATCH-01: the automatic batch close rides on the same idle check; each tick catches its own errors
+        keyWatchScheduler.scheduleWithFixedDelay(() -> { keyWatchTick(); autoBatchTick(); },
                 KeyRenewalPolicy.CHECK_INTERVAL_MS, KeyRenewalPolicy.CHECK_INTERVAL_MS,
                 TimeUnit.MILLISECONDS);
     }
@@ -379,6 +390,168 @@ public class AtmHostService {
         } catch (Throwable t) {
             Log.e(TAG, "Key watch tick failed: " + t.getMessage());
         }
+    }
+
+    // ---- BATCH-01 (6.2.27): close the batch by itself at the CasHUB auto_batch_time ----
+
+    private static final String AUTO_BATCH_PREFS = "auto_batch";
+    private static final String PREF_LAST_DEALT_DAY = "last_dealt_day";
+    private static final String PREF_LAST_RESULT = "last_result";
+
+    /** Prints the automatic close report; true when it came out. Set by MainActivity, which owns the printer. */
+    public interface SlipPrinter {
+        boolean print(String text);
+    }
+
+    private volatile SlipPrinter slipPrinter;
+    private volatile int autoBatchPendingDay;
+    private volatile int autoBatchTries;
+    private volatile long autoBatchLastTryMs;
+    private volatile boolean autoBatchInFlight;
+
+    public void setSlipPrinter(SlipPrinter p) {
+        slipPrinter = p;
+    }
+
+    /** The Admin card's lines: the setting, then the last automatic close when there was one. */
+    public static String autoBatchStatusLine(Context ctx) {
+        castech.emvtxn.AutoBatchTime t = castech.emvtxn.GlobalPara.atmAutoBatchTime;
+        StringBuilder b = new StringBuilder("Auto batch close: ").append(t.describe());
+        if (t.isOn() && !castech.emvtxn.atm.AutoBatchPolicy.zoneReady(java.util.TimeZone.getDefault())) {
+            b.append(", waiting for time zone");
+        }
+        castech.emvtxn.atm.AutoBatchResult last = ctx == null ? null : castech.emvtxn.atm.AutoBatchResult.fromPref(
+                ctx.getSharedPreferences(AUTO_BATCH_PREFS, Context.MODE_PRIVATE).getString(PREF_LAST_RESULT, null));
+        if (last != null) b.append("\nLast: ").append(last.describe());
+        return b.toString();
+    }
+
+    /** Busy for the automatic close: everything the key watch waits for, plus a key download or an armed register slot. */
+    private boolean autoBatchBusy(AtmTransactionManager tm) {
+        return terminalBusy(tm) || isKeyDownloadInProgress() || castech.emvtxn.pos.PosTransactionObserver.isArmed();
+    }
+
+    /**
+     * Once a minute: when the scheduled close is due (AutoBatchPolicy) and the terminal is free,
+     * claim the host connection, re-check, and send Type 87 with reset; the reply closes the batch
+     * and prints the report. Must never throw: it shares the key watch's scheduler.
+     */
+    private void autoBatchTick() {
+        try {
+            if (!initialized || autoBatchInFlight) return;
+            castech.emvtxn.AutoBatchTime time = castech.emvtxn.GlobalPara.atmAutoBatchTime;
+            AtmTransactionManager tm = transactionManager;
+            if (time == null || !time.isOn() || tm == null) return;
+            SharedPreferences prefs = context.getSharedPreferences(AUTO_BATCH_PREFS, Context.MODE_PRIVATE);
+            long now = System.currentTimeMillis();
+            final int day = castech.emvtxn.atm.AutoBatchPolicy.dueCloseDay(now, java.util.TimeZone.getDefault(),
+                    time, prefs.getInt(PREF_LAST_DEALT_DAY, 0));
+            if (day == 0) return;
+            if (day != autoBatchPendingDay) {
+                autoBatchPendingDay = day;
+                autoBatchTries = 0;
+                autoBatchLastTryMs = 0;
+            }
+            if (!castech.emvtxn.atm.AutoBatchPolicy.mayTryNow(now, autoBatchTries, autoBatchLastTryMs)) return;
+            if (autoBatchBusy(tm)) return;
+            // Claim, then check again: a customer, drain or download that started after the first
+            // check either sees the claim or is seen here.
+            AtmTransactionManager.claimBatchClose();
+            boolean handedOff = false;
+            try {
+                if (autoBatchBusy(tm)) return;
+                castech.emvtxn.atm.TransactionLogManager log =
+                        castech.emvtxn.atm.TransactionLogManager.getInstance(context);
+                int batch = log.currentBatchId();
+                if (log.countHostAnswered(batch) == 0) {
+                    Log.d(TAG, "Auto batch close " + day + ": batch " + batch + " empty, skipped");
+                    recordAutoBatch(day, new castech.emvtxn.atm.AutoBatchResult(day, 0,
+                            castech.emvtxn.atm.AutoBatchResult.Kind.SKIPPED_EMPTY, false, now));
+                    return;
+                }
+                autoBatchTries++;
+                autoBatchLastTryMs = now;
+                autoBatchInFlight = true;
+                Log.d(TAG, "Auto batch close " + day + ": batch " + batch + ", Type 87 reset (try "
+                        + autoBatchTries + " of " + castech.emvtxn.atm.AutoBatchPolicy.MAX_TRIES + ")");
+                tm.requestHostTotals(true, new AtmTransactionManager.HostTotalsCallback() {
+                    @Override
+                    public void onHostTotalsReceived(HostTotalsResponse response) {
+                        if (response != null && response.isSuccess()) {
+                            finishAutoBatch(day, castech.emvtxn.atm.BatchClose.automatic(
+                                    castech.emvtxn.atm.BatchClose.fromResponse(response)));
+                        } else {
+                            autoBatchHostFailed(day, response == null ? "no reply" : response.getErrorMessage());
+                        }
+                    }
+
+                    @Override
+                    public void onError(String error) {
+                        autoBatchHostFailed(day, error);
+                    }
+                });
+                handedOff = true;
+            } finally {
+                if (!handedOff) {
+                    autoBatchInFlight = false;
+                    AtmTransactionManager.releaseBatchClose();
+                }
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "Auto batch tick failed: " + t.getMessage());
+        }
+    }
+
+    private void autoBatchHostFailed(int day, String why) {
+        if (autoBatchTries < castech.emvtxn.atm.AutoBatchPolicy.MAX_TRIES) {
+            Log.w(TAG, "Auto batch close " + day + ": host totals failed (" + why + "), try "
+                    + autoBatchTries + " of " + castech.emvtxn.atm.AutoBatchPolicy.MAX_TRIES + "; retrying later");
+            autoBatchInFlight = false;
+            AtmTransactionManager.releaseBatchClose();
+            return;
+        }
+        Log.e(TAG, "Auto batch close " + day + ": host totals failed (" + why + ") "
+                + autoBatchTries + " times; closing locally, host totals not reset");
+        finishAutoBatch(day, castech.emvtxn.atm.BatchClose.automaticHostNotReset());
+    }
+
+    /** Local close, report, record; runs on the transaction executor, releases the claim. */
+    private void finishAutoBatch(int day, castech.emvtxn.atm.BatchClose how) {
+        try {
+            castech.emvtxn.atm.TransactionLogManager log = castech.emvtxn.atm.TransactionLogManager.getInstance(context);
+            int closing = log.currentBatchId();
+            castech.emvtxn.atm.report.DetailReport.Summary s = castech.emvtxn.atm.report.DetailReport.summarize(
+                    castech.emvtxn.atm.report.ReportRows.fromLogs(log.getTransactionsForBatch(closing)));
+            log.closeCurrentBatch(s, how);
+            long now = System.currentTimeMillis();
+            // Always printed (owner 2026-11-10), whatever receipt_printing says; a print failure keeps the close
+            boolean printed = false;
+            SlipPrinter p = slipPrinter;
+            try {
+                printed = p != null && p.print(castech.emvtxn.atm.report.BatchCloseSlip.autoClose(
+                        closing, castech.emvtxn.GlobalPara.atmTerminalId, now, how));
+            } catch (Throwable t) {
+                Log.e(TAG, "Auto batch close report not printed: " + t.getMessage());
+            }
+            recordAutoBatch(day, new castech.emvtxn.atm.AutoBatchResult(day, closing, how.hostReset
+                    ? castech.emvtxn.atm.AutoBatchResult.Kind.CLOSED
+                    : castech.emvtxn.atm.AutoBatchResult.Kind.CLOSED_HOST_NOT_RESET, printed, now));
+            Log.w(TAG, "Auto batch close " + day + ": batch " + closing + " closed"
+                    + (how.hostReset ? "" : ", host totals not reset") + (printed ? ", printed" : ", NOT printed"));
+        } catch (Throwable t) {
+            Log.e(TAG, "Auto batch close " + day + " failed locally: " + t.getMessage());
+        } finally {
+            autoBatchInFlight = false;
+            AtmTransactionManager.releaseBatchClose();
+        }
+    }
+
+    private void recordAutoBatch(int day, castech.emvtxn.atm.AutoBatchResult r) {
+        context.getSharedPreferences(AUTO_BATCH_PREFS, Context.MODE_PRIVATE).edit()
+                .putInt(PREF_LAST_DEALT_DAY, day)
+                .putString(PREF_LAST_RESULT, r.toPref())
+                .commit();
+        autoBatchPendingDay = 0;
     }
 
     /**
@@ -1240,6 +1413,12 @@ public class AtmHostService {
         if (isKeyDownloadInProgress()) {
             processingReversals = false;
             Log.d(TAG, "drainPendingReversals: key download running, deferring");
+            return new DrainResult(0, 0);
+        }
+        // BATCH-01: same for an automatic batch close (its Type 87 forces a reconnect)
+        if (AtmTransactionManager.isBatchCloseRunning()) {
+            processingReversals = false;
+            Log.d(TAG, "drainPendingReversals: automatic batch close running, deferring");
             return new DrainResult(0, 0);
         }
         Log.d(TAG, "Reversal drain loop starting (includeFailed=" + includeFailed + ")");

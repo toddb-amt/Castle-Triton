@@ -79,7 +79,8 @@ public final class AtmHostServiceGateway implements PosTerminalGateway {
                 initialized && hostService.hasWorkingKeys(),
                 initialized && hostService.isKeyDownloadInProgress(),
                 initialized && hostService.isTransactionInProgress(),
-                GlobalPara.atmTransactionInProgress);
+                GlobalPara.atmTransactionInProgress,
+                initialized && hostService.isBatchCloseInProgress());
     }
 
     @Override

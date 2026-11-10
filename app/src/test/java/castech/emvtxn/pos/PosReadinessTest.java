@@ -12,43 +12,43 @@ public class PosReadinessTest {
 
     @Test
     public void readyWhenInitializedKeyLoadedAndIdle() {
-        assertEquals("", PosReadiness.notReadyReason(true, true, false, false, false));
+        assertEquals("", PosReadiness.notReadyReason(true, true, false, false, false, false));
     }
 
     @Test
     public void notInitializedComesFirst() {
         assertEquals(PosReadiness.REASON_NOT_INITIALIZED,
-                PosReadiness.notReadyReason(false, false, true, true, true));
+                PosReadiness.notReadyReason(false, false, true, true, true, false));
     }
 
     @Test
     public void noKeyLoaded() {
         assertEquals(PosReadiness.REASON_NO_KEY,
-                PosReadiness.notReadyReason(true, false, false, false, false));
+                PosReadiness.notReadyReason(true, false, false, false, false, false));
     }
 
     @Test
     public void downloadRunningEvenWithAKeyLoaded() {
         assertEquals(PosReadiness.REASON_KEY_DOWNLOADING,
-                PosReadiness.notReadyReason(true, true, true, false, false));
+                PosReadiness.notReadyReason(true, true, true, false, false, false));
     }
 
     @Test
     public void downloadRunningWithNoKeyReportsTheDownload() {
         assertEquals(PosReadiness.REASON_KEY_DOWNLOADING,
-                PosReadiness.notReadyReason(true, false, true, false, false));
+                PosReadiness.notReadyReason(true, false, true, false, false, false));
     }
 
     @Test
     public void hostTransactionInProgress() {
         assertEquals(PosReadiness.REASON_HOST_BUSY,
-                PosReadiness.notReadyReason(true, true, false, true, false));
+                PosReadiness.notReadyReason(true, true, false, true, false, false));
     }
 
     @Test
     public void customerTransactionInProgress() {
         assertEquals(PosReadiness.REASON_CUSTOMER_BUSY,
-                PosReadiness.notReadyReason(true, true, false, false, true));
+                PosReadiness.notReadyReason(true, true, false, false, true, false));
     }
 
     @Test
@@ -58,5 +58,17 @@ public class PosReadinessTest {
         assertEquals(true, PosReadiness.REASON_KEY_DOWNLOADING.toLowerCase().contains("key"));
         assertEquals(false, PosReadiness.REASON_HOST_BUSY.toLowerCase().contains("key"));
         assertEquals(false, PosReadiness.REASON_CUSTOMER_BUSY.toLowerCase().contains("key"));
+    }
+
+    @Test
+    public void batchCloseRunningIsHostBusy() {
+        assertEquals(PosReadiness.REASON_HOST_BUSY,
+                PosReadiness.notReadyReason(true, true, false, false, false, true));
+    }
+
+    @Test
+    public void keyDownloadStillWinsOverBatchClose() {
+        assertEquals(PosReadiness.REASON_KEY_DOWNLOADING,
+                PosReadiness.notReadyReason(true, true, true, false, false, true));
     }
 }

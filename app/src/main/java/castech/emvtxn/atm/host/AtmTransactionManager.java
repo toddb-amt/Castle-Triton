@@ -827,6 +827,25 @@ public class AtmTransactionManager {
         keyDownloadsActive.decrementAndGet();
     }
 
+    /**
+     * BATCH-01 (6.2.27): an automatic batch close holds the host connection (its Type 87 forces a
+     * reconnect) from the claim until its reply is handled. Walk-up, register, key watch and the
+     * reversal drain all wait while it is held; the close claims first and checks them second.
+     */
+    private static final AtomicInteger batchClosesActive = new AtomicInteger();
+
+    public static void claimBatchClose() {
+        batchClosesActive.incrementAndGet();
+    }
+
+    public static void releaseBatchClose() {
+        batchClosesActive.decrementAndGet();
+    }
+
+    public static boolean isBatchCloseRunning() {
+        return batchClosesActive.get() > 0;
+    }
+
     private volatile boolean shutDown;
 
     /**

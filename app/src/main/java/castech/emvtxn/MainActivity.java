@@ -1008,6 +1008,22 @@ public class MainActivity extends AppCompatActivity {
 
                 // Create and initialize service
                 atmHostService = new AtmHostService(this);
+                // BATCH-01: the automatic close prints its report (always, whatever receipt_printing says)
+                atmHostService.setSlipPrinter(text -> {
+                    if (Printer == null) return false;
+                    try {
+                        // printf reports nothing: check paper first and the printer's status after
+                        if (Printer.isOutOfPaper()) {
+                            Log.e(TAG, "Auto batch close report not printed: out of paper");
+                            return false;
+                        }
+                        Printer.printf(text);   // self-contained: initPage + drawText + printPage
+                        return Printer.getStatus() == 0;
+                    } catch (Exception e) {
+                        Log.e(TAG, "Auto batch close report print failed: " + e.getMessage());
+                        return false;
+                    }
+                });
                 if (atmHostService.initialize(config)) {
                     Log.d(TAG, "ATM Host Service initialized successfully");
                     atmHostServiceConfigSignature = currentHostConfigSignature();
@@ -3138,7 +3154,9 @@ public class MainActivity extends AppCompatActivity {
                 // KEY-03: a running key download is waited out, not counted against the
                 // retry budget; one 88 on a busy MUX can outlast the whole budget, and the
                 // customer was told "not ready" while the key they needed was arriving.
-                if (atmHostService == null || !atmHostService.isKeyDownloadInProgress()) {
+                // BATCH-01: an automatic batch close is waited out the same way.
+                if (atmHostService == null || (!atmHostService.isKeyDownloadInProgress()
+                        && !atmHostService.isBatchCloseInProgress())) {
                     txnReadyRetryCount++;
                 }
                 Log.w(TAG, "Transaction not ready — waiting for key download (attempt "
@@ -6182,8 +6200,10 @@ public class MainActivity extends AppCompatActivity {
         }
         // KEY-03: also wait out a running key download (startup, the idle key watch, a
         // 76 re-key) so the sale never shares the host connection with a Type 88.
+        // BATCH-01: and an automatic batch close (its Type 87 holds the host connection).
         return atmHostService != null && atmHostService.hasWorkingKeys()
-                && !atmHostService.isKeyDownloadInProgress();
+                && !atmHostService.isKeyDownloadInProgress()
+                && !atmHostService.isBatchCloseInProgress();
     }
 
     private boolean requestATMPin() {

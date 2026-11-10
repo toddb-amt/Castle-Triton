@@ -11,6 +11,9 @@ package castech.emvtxn.pos;
  *
  * <p>{@link PosTransactionExecutor} maps a reason containing "key" to {@code key_not_loaded}
  * and anything else to {@code host_unreachable}.</p>
+ *
+ * <p>BATCH-01 (6.2.27): an automatic batch close (Type 87) also holds the host connection, so it
+ * counts as a host transaction.</p>
  */
 public final class PosReadiness {
 
@@ -24,9 +27,10 @@ public final class PosReadiness {
 
     public static String notReadyReason(boolean initialized, boolean keyLoaded,
                                         boolean keyDownloading, boolean hostTxnInProgress,
-                                        boolean customerTxnInProgress) {
+                                        boolean customerTxnInProgress, boolean batchCloseRunning) {
         if (!initialized)          return REASON_NOT_INITIALIZED;
         if (keyDownloading)        return REASON_KEY_DOWNLOADING;
+        if (batchCloseRunning)     return REASON_HOST_BUSY;
         if (!keyLoaded)            return REASON_NO_KEY;
         if (hostTxnInProgress)     return REASON_HOST_BUSY;
         if (customerTxnInProgress) return REASON_CUSTOMER_BUSY;
