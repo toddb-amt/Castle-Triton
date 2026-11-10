@@ -1738,36 +1738,66 @@ public class MainActivity extends AppCompatActivity {
                     android.widget.Toast.LENGTH_SHORT).show();
             return;
         }
+        // BATCH-01 (6.2.27): once a batch has been closed, ask which one (the morning clerk prints yesterday's)
         new Thread(() -> {
-            final int batch;
-            final long opened;
-            final java.util.List<castech.emvtxn.atm.report.ReportRow> rows;
+            castech.emvtxn.atm.TransactionLogManager.ClosedBatch last = null;
             try {
-                castech.emvtxn.atm.TransactionLogManager m =
-                        castech.emvtxn.atm.TransactionLogManager.getInstance(getApplicationContext());
-                batch = m.currentBatchId();
-                opened = m.currentBatchOpenedAt();
-                rows = castech.emvtxn.atm.report.ReportRows.fromLogs(m.getTransactionsForBatch(batch));
+                last = castech.emvtxn.atm.TransactionLogManager.getInstance(getApplicationContext()).lastClosedBatch();
             } catch (Throwable t) {
-                runOnUiThread(() -> new AlertDialog.Builder(MainActivity.this).setTitle("Detail Report")
-                        .setMessage("Transaction journal unavailable: " + t.getMessage())
-                        .setPositiveButton("OK", null).show());
+                Log.w(TAG, "last closed batch unavailable: " + t.getMessage());
+            }
+            final castech.emvtxn.atm.TransactionLogManager.ClosedBatch closed = last;
+            if (closed == null) {
+                detailReportFor(null);
                 return;
             }
-            final castech.emvtxn.atm.report.DetailReport.Summary s = castech.emvtxn.atm.report.DetailReport.summarize(rows);
-            final String text = castech.emvtxn.atm.report.DetailReport.render(
-                    new castech.emvtxn.atm.report.DetailReport.Header(batch, opened, System.currentTimeMillis(),
-                            GlobalPara.atmTerminalId), rows);
             runOnUiThread(() -> new AlertDialog.Builder(MainActivity.this)
-                .setTitle("Print Detail Report?")
-                .setMessage("Batch " + String.format(java.util.Locale.US, "%03d", batch) + " — " + s.withdrawals
-                        + " approved withdrawal(s), $" + castech.emvtxn.Money.dollars(s.amountCents + s.feeCents + s.tipCents)
-                        + " since " + new java.text.SimpleDateFormat("MM/dd HH:mm", java.util.Locale.US).format(new java.util.Date(opened)))
-                .setPositiveButton("Print", (d, w) -> printOrShowReport(text))
-                .setNeutralButton("View", (d, w) -> showReportDialog(text))
+                .setTitle("Detail Report")
+                .setItems(new String[] { "Current batch",
+                        "Last closed batch (" + String.format(java.util.Locale.US, "%03d", closed.id) + ")" },
+                        (d, which) -> new Thread(() -> detailReportFor(which == 1 ? closed : null), "DetailReport").start())
                 .setNegativeButton("Cancel", null)
                 .show());
         }, "DetailReport").start();
+    }
+
+    /** The open batch ({@code closed} null) or a closed one; runs off the main thread. */
+    private void detailReportFor(final castech.emvtxn.atm.TransactionLogManager.ClosedBatch closed) {
+        final int batch;
+        final long opened;
+        final java.util.List<castech.emvtxn.atm.report.ReportRow> rows;
+        try {
+            castech.emvtxn.atm.TransactionLogManager m =
+                    castech.emvtxn.atm.TransactionLogManager.getInstance(getApplicationContext());
+            batch = closed != null ? closed.id : m.currentBatchId();
+            opened = closed != null ? closed.openedAt : m.currentBatchOpenedAt();
+            rows = castech.emvtxn.atm.report.ReportRows.fromLogs(m.getTransactionsForBatch(batch));
+        } catch (Throwable t) {
+            runOnUiThread(() -> new AlertDialog.Builder(MainActivity.this).setTitle("Detail Report")
+                    .setMessage("Transaction journal unavailable: " + t.getMessage())
+                    .setPositiveButton("OK", null).show());
+            return;
+        }
+        final castech.emvtxn.atm.report.DetailReport.Summary s = castech.emvtxn.atm.report.DetailReport.summarize(rows);
+        final castech.emvtxn.atm.report.DetailReport.Header header = closed == null
+                ? new castech.emvtxn.atm.report.DetailReport.Header(batch, opened, System.currentTimeMillis(),
+                        GlobalPara.atmTerminalId)
+                : new castech.emvtxn.atm.report.DetailReport.Header(batch, opened, System.currentTimeMillis(),
+                        GlobalPara.atmTerminalId, closed.closedAt, closed.close);
+        final String text = castech.emvtxn.atm.report.DetailReport.render(header, rows);
+        final java.text.SimpleDateFormat when = new java.text.SimpleDateFormat("MM/dd HH:mm", java.util.Locale.US);
+        final String span = closed == null
+                ? " since " + when.format(new java.util.Date(opened))
+                : ", closed " + when.format(new java.util.Date(closed.closedAt));
+        runOnUiThread(() -> new AlertDialog.Builder(MainActivity.this)
+            .setTitle("Print Detail Report?")
+            .setMessage("Batch " + String.format(java.util.Locale.US, "%03d", batch) + " — " + s.withdrawals
+                    + " approved withdrawal(s), $" + castech.emvtxn.Money.dollars(s.amountCents + s.feeCents + s.tipCents)
+                    + span)
+            .setPositiveButton("Print", (d, w) -> printOrShowReport(text))
+            .setNeutralButton("View", (d, w) -> showReportDialog(text))
+            .setNegativeButton("Cancel", null)
+            .show());
     }
 
     /**
@@ -1932,49 +1962,10 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
 
-        StringBuilder r = new StringBuilder();
-        r.append("================================\n");
-        r.append(batchClosed ? "      BATCH CLOSE REPORT\n" : "         HOST TOTALS\n");
-        r.append("================================\n");
-        r.append("\n");
-
-        java.text.SimpleDateFormat sdf =
-                new java.text.SimpleDateFormat("MM/dd/yyyy HH:mm:ss", java.util.Locale.US);
-        r.append("Date: ").append(sdf.format(new java.util.Date())).append("\n");
-        // 6.2.11: terminal-owned batch number, so this paper matches the Detail Report
-        if (batchId > 0) r.append("Batch #: ").append(String.format(java.util.Locale.US, "%03d", batchId)).append("\n");
-        String terminalId = response.getTerminalId();
-        if (terminalId != null && !terminalId.isEmpty()) {
-            r.append("Terminal: ").append(terminalId).append("\n");
-        }
-        r.append("\n");
-
-        r.append("--------------------------------\n");
-        r.append("COUNTS\n");
-        r.append("--------------------------------\n");
-        r.append("Withdrawals: ").append(String.format("%6d", response.getWithdrawalCount())).append("\n");
-        r.append("Bal Inquiry: ").append(String.format("%6d", response.getBalanceInquiryCount())).append("\n");
-        r.append("Transfers:   ").append(String.format("%6d", response.getTransferCount())).append("\n");
-        r.append("Non-Cash:    ").append(String.format("%6d", response.getNonCashCount())).append("\n");
-        r.append("TOTAL:       ").append(String.format("%6d", response.getTotalTransactionCount())).append("\n");
-        r.append("\n");
-
-        r.append("--------------------------------\n");
-        r.append("AMOUNTS\n");
-        r.append("--------------------------------\n");
-        r.append("Cash Disp:  ").append(response.getTotalCashDispensedFormatted()).append("\n");
-        r.append("Non-Cash:   ").append(response.getTotalNonCashFormatted()).append("\n");
-        r.append("Surcharges: ").append(response.getTotalSurchargesFormatted()).append("\n");
-        r.append("\n");
-
-        r.append("================================\n");
-        if (batchClosed) {
-            r.append("   BATCH CLOSED SUCCESSFULLY\n");
-            r.append("================================\n");
-        }
-        r.append("\n\n\n");
-
-        final String receipt = r.toString();
+        // BATCH-01 (6.2.27): the text now comes from BatchCloseSlip (byte-for-byte the 6.2.26 slip),
+        // shared with the automatic close
+        final String receipt = castech.emvtxn.atm.report.BatchCloseSlip.hostTotals(
+                response, batchClosed, batchId, System.currentTimeMillis());
         new Thread(new Runnable() {
             @Override
             public void run() {
