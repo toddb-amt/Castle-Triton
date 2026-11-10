@@ -137,6 +137,8 @@ public class GlobalPara
 	public static volatile boolean atmSwipeEnabled = true;
 	/** RCPT-04 (6.2.21): CasHUB `receipt_printing`, default ON. Off → no slip is printed after a transaction (the screen is the record; Reprint Receipt and the reports still print). */
 	public static volatile boolean atmReceiptPrinting = true;
+	/** BATCH-01 (6.2.27): CasHUB {@code auto_batch_time}; off unless pushed (HH:mm = close the batch by itself once a day at that local time). */
+	public static volatile AutoBatchTime atmAutoBatchTime = AutoBatchTime.OFF;
 	public static double atmFlatFeeAmount = 3.00;
 	public static double atmPercentageFee = 0.0;
 

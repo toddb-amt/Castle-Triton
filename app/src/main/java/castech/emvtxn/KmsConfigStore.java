@@ -58,6 +58,7 @@ public final class KmsConfigStore {
                     "tip_rounding="   + GlobalPara.atmTipRounding.toParam() + "\n" +
                     "swipe_enabled="  + GlobalPara.atmSwipeEnabled       + "\n" +
                     "receipt_printing=" + GlobalPara.atmReceiptPrinting  + "\n" +
+                    "auto_batch_time=" + GlobalPara.atmAutoBatchTime.toParam() + "\n" +
                     "flat_fee="       + GlobalPara.atmFlatFeeAmount      + "\n" +
                     "percentage_fee=" + GlobalPara.atmPercentageFee      + "\n" +
                     "min_amount="     + GlobalPara.atmMinAmount          + "\n" +
@@ -154,6 +155,7 @@ public final class KmsConfigStore {
                     case "tip_rounding":   GlobalPara.atmTipRounding = tipRounding(k, v, GlobalPara.atmTipRounding); break;
                     case "swipe_enabled":  GlobalPara.atmSwipeEnabled = parseBool(k, v, GlobalPara.atmSwipeEnabled); break;
                     case "receipt_printing": GlobalPara.atmReceiptPrinting = parseBool(k, v, GlobalPara.atmReceiptPrinting); break;
+                    case "auto_batch_time": GlobalPara.atmAutoBatchTime = autoBatchTime(k, v, GlobalPara.atmAutoBatchTime); break;
                     // Money values must be >= 0: AmountBreakdown refuses a negative fee loudly, so a
                     // negative value here would end every transaction (6.2.13 review I4). Keep the
                     // previous value and say so.
@@ -182,6 +184,16 @@ public final class KmsConfigStore {
     private static TipPresets tipPresets(String key, String raw, TipPresets current) {
         try {
             return TipPresets.parse(raw);
+        } catch (IllegalArgumentException bad) {
+            Log.w(TAG, "Config " + key + "=" + raw.trim() + " rejected (" + bad.getMessage() + ") — keeping " + current.toParam());
+            return current;
+        }
+    }
+
+    /** BATCH-01: HH:mm or off; anything else (blank included) is logged with the reason and the current value kept. */
+    private static AutoBatchTime autoBatchTime(String key, String raw, AutoBatchTime current) {
+        try {
+            return AutoBatchTime.parse(raw);
         } catch (IllegalArgumentException bad) {
             Log.w(TAG, "Config " + key + "=" + raw.trim() + " rejected (" + bad.getMessage() + ") — keeping " + current.toParam());
             return current;
