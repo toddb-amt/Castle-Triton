@@ -48,6 +48,62 @@ Template:
 
 ---
 
+## 6.2.27 · 2026-11-10 · automatic batch close at a set time (BATCH-01) · base 6.2.26 · versionCode 89
+
+### Highlights
+Vendors asked to have the terminal close its batch on its own at a time they choose. 6.2.27 adds the
+CasHUB parameter `auto_batch_time` (`HH:mm` in the terminal's local time, or `off`). Once a day at that
+time, when the terminal is free, it sends Host Totals with reset to the processor, closes its own batch
+and always prints an AUTO BATCH CLOSE REPORT. Terminals without the parameter behave exactly as 6.2.26.
+
+### What operators and customers will notice
+- With `auto_batch_time` set, a slip headed "AUTO BATCH CLOSE REPORT" prints at the set time, ending
+  "BATCH CLOSED (AUTOMATIC)". It prints even when `receipt_printing` is off.
+- If the processor cannot be reached after 3 tries 5 minutes apart, the batch is still closed on the
+  terminal and the slip says "HOST TOTALS NOT RESET": run Host Totals to check the processor side.
+- An empty batch (no approved or declined transaction) is skipped: no slip, nothing sent.
+- A customer who arrives during the close (a few seconds) sees "Terminal starting up, please wait";
+  a register sale in that moment gets `host_unreachable` and can retry.
+- Detail Report now asks "Current batch" or "Last closed batch", and a closed batch shows whether it
+  was auto-closed and the processor totals at close.
+- The Admin fee card shows the auto-close setting and the last result (for example
+  "11/10 20:40 closed batch 001, printed").
+
+### Fixes and features
+- **Admin / Host:** new `auto_batch_time` parameter and automatic close. Once per scheduled day; a close
+  missed because the terminal was busy or off happens at the next free moment and counts for that day;
+  several missed days close once. The first time a time is set it never closes straight away: it waits
+  for the next scheduled time. It never fires while the terminal's time zone is GMT/UTC. BATCH-01.
+- **Host:** during the close no transaction, reversal or key download uses the processor connection.
+- **Other:** the manual Close Batch slip is unchanged (now built by the same slip code, checked
+  byte-for-byte by a test).
+
+### Known issues and deferred
+- A register `settlement` with reset still does not close the terminal's own batch (BATCH-02).
+- The portal does not receive a batch-close summary; a nightly cut in MyView is portal work.
+- Review minors deferred: a second Host Totals if the host service is rebuilt mid-close; manual Close
+  Batch and register settlement do not check the auto-close claim; concurrent slip printing.
+
+### Verification
+- Unit: `AutoBatchTimeTest` 7, `KmsConfigStoreAutoBatchTest` 5, `AutoBatchPolicyTest` 16,
+  `BatchCloseTest` 5, `BatchCloseSlipTest` 5, `AutoBatchResultTest` 6, `KeyDownloadYieldTest` 3,
+  `DetailReportTest` +5, `PosReadinessTest` +2. Suite: see the build info.
+- Bench S1F4 PRO (release-signed build of this code as versionCode 88, Wi-Fi, EFX), 2026-11-10: batches
+  database upgraded 3 to 4 with existing data; `auto_batch_time=20:40` set through the provisioning app,
+  applied 20:36:56, armed for that day; at 20:40:46 Host Totals with reset answered on the first try,
+  batch 1 closed and batch 2 opened, slip printed 20:40:50; slip, Detail Report and Admin card checked
+  by the owner.
+- Not exercised on a terminal: the processor-unreachable path, an empty-batch skip, a close held off by
+  a customer or register sale, a missed day.
+
+### Upgrade notes
+- CasHUB plain-install push. The batches table upgrades in place on first start (no data lost).
+- New parameter `auto_batch_time`, handed off to the provisioning app (`CHANGES-6.2.26-6.2.27.md`).
+  Set it at terminal or merchant scope with the terminal's `time_zone`; the provisioning app refuses it
+  with a UTC zone. The install completes at the terminal's next reboot.
+
+---
+
 ## 6.2.26 · 2026-11-04 · the working key is renewed before it runs out (KEY-01, KEY-02, KEY-03, HOST-05) · base 6.2.25 · versionCode 88
 
 ### Highlights
