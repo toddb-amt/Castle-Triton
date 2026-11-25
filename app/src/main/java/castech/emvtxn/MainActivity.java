@@ -290,6 +290,8 @@ public class MainActivity extends AppCompatActivity {
 
             getApplicationContext().registerReceiver(GlobalPara.scrnBrdcstRecver, GlobalPara.scrnIntentFilter);
             DebugReceiptPreview.register(this);   // debug builds only: staged approval screen for layout checks
+            DebugReversalBannerPreview.register(this);   // debug builds only: REV-03 reversal banner mock
+            DebugForceReversal.register(this);   // debug builds only: reverse the next approval (bench test)
             // ADM-10: warm the IMEI once, off the UI thread, so the Admin Network card has it at once
             new Thread(() -> TerminalImei.read(getApplicationContext()), "imei-read").start();
 
@@ -401,6 +403,8 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         DebugReceiptPreview.unregister(this);
+        DebugReversalBannerPreview.unregister(this);
+        DebugForceReversal.unregister(this);
         if (posOrchestrator != null) {
             Log.d(TAG, "onDestroy: stopping POS orchestrator");
             try { posOrchestrator.stop("terminal app closing"); } catch (Exception e) {
@@ -496,6 +500,35 @@ public class MainActivity extends AppCompatActivity {
             reversalBannerText = null;
         }
         updateServiceBanner();
+    }
+
+    /** A red reversal banner is up and the operator has not pressed OK yet. UI thread only. */
+    private boolean reversalBannerAwaitingOk;
+
+    /**
+     * REV-03: shows the centre reversal banner. A red state (cancelled / not completed) stays until
+     * OK; an "in progress" never covers a red state that is still waiting for OK. Any thread.
+     */
+    private void showReversalBanner(castech.emvtxn.atm.host.ReversalBannerPolicy.Shown shown,
+                                    long amountCents, long createdMillis) {
+        runOnUiThread(() -> {
+            if (shown == castech.emvtxn.atm.host.ReversalBannerPolicy.Shown.HIDE) {
+                // Review C1: remove a progress overlay; a red state waits for its OK.
+                if (!reversalBannerAwaitingOk) ReversalBanner.hide();
+                return;
+            }
+            ReversalBanner.State state;
+            switch (shown) {
+                case REVERSED:      state = ReversalBanner.State.REVERSED; break;
+                case NOT_COMPLETED: state = ReversalBanner.State.NOT_COMPLETED; break;
+                default:            state = ReversalBanner.State.IN_PROGRESS; break;
+            }
+            if (state == ReversalBanner.State.IN_PROGRESS && reversalBannerAwaitingOk) return;
+            boolean red = state != ReversalBanner.State.IN_PROGRESS;
+            reversalBannerAwaitingOk = red;
+            ReversalBanner.show(this, state, amountCents, createdMillis,
+                    red ? () -> reversalBannerAwaitingOk = false : null);
+        });
     }
 
     /** Composes paper + reversal notices onto the one banner view. UI thread only. */
@@ -630,8 +663,9 @@ public class MainActivity extends AppCompatActivity {
     private int currentSignalRes = 0;
 
     /**
-     * Adaptive network indicator: shows the WiFi fan when connected over WiFi and
-     * the cell bars when connected over cellular (whichever transport is active),
+     * Adaptive network indicator: shows the Ethernet port when the cradle LAN is the
+     * active network, the WiFi fan when connected over WiFi and the cell bars when
+     * connected over cellular (whichever transport is active),
      * with its signal level. When nothing is connected it shows an empty glyph for
      * the transport the unit has (cellular if a SIM is present, else WiFi).
      */
@@ -640,20 +674,25 @@ public class MainActivity extends AppCompatActivity {
             ImageView img = findViewById(R.id.imgSignalStatus);
             if (img == null) return;
 
-            boolean wifi = false, cell = false;
+            boolean wifi = false, cell = false, ethernet = false;
             android.net.ConnectivityManager cm =
                     (android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
             if (cm != null) {
                 android.net.Network n = cm.getActiveNetwork();
                 android.net.NetworkCapabilities caps = (n != null) ? cm.getNetworkCapabilities(n) : null;
                 if (caps != null) {
+                    ethernet = caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET);
                     wifi = caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI);
                     cell = caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR);
                 }
             }
 
             int res, level;
-            if (wifi) {
+            if (ethernet) {
+                // NET-01: cradle LAN (S1F4B). One glyph, no bars; Android makes
+                // Ethernet the default network whenever it is up.
+                res = R.drawable.ic_ethernet; level = 0;
+            } else if (wifi) {
                 res = R.drawable.ic_wifi_level; level = wifiSignalLevel();
             } else if (cell) {
                 res = R.drawable.ic_cell_level; level = cellSignalLevel();
@@ -1179,6 +1218,8 @@ public class MainActivity extends AppCompatActivity {
                     };
                     atmHostService.setEventListener(atmTransactionEventListener);
                     Log.d(TAG, "ATM Host Service event listener set");
+                    // REV-03 (6.2.28): centre banner for reversals, on its own channel.
+                    atmHostService.setReversalBannerSink(this::showReversalBanner);
                     // Banner reflects records left over from before this boot right away
                     // (the boot drain below refreshes it again when it finishes).
                     atmHostService.publishReversalBacklog();
@@ -1541,6 +1582,9 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
 
+        // 6.2.28 settled item 9: orphaned pre-send records become timeout reversals or STALE.
+        atmHostService.sweepOrphanedPresend();
+
         int pendingCount = atmHostService.getPendingReversalCount();
         if (pendingCount == 0) {
             Log.d(TAG, "No pending reversals to process");
@@ -1550,7 +1594,10 @@ public class MainActivity extends AppCompatActivity {
         Log.d(TAG, "Found " + pendingCount + " pending reversal(s) from previous session");
 
         // Process on background thread
-        atmHostService.processPendingReversals(new AtmHostService.ReversalProcessingCallback() {
+        // BOOT counts as an automatic round (REV-05) and shows no banner.
+        atmHostService.processPendingReversals(
+                castech.emvtxn.atm.host.ReversalRetryPolicy.DrainTrigger.BOOT,
+                new AtmHostService.ReversalProcessingCallback() {
             @Override
             public void onProcessingReversal(castech.emvtxn.atm.host.ReversalPersistenceManager.PendingReversal reversal) {
                 Log.d(TAG, "Processing pending reversal: " + reversal.getTransactionId());

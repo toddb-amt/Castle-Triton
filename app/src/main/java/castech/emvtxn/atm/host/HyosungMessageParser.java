@@ -183,8 +183,10 @@ public class HyosungMessageParser {
         ReversalResponse response = new ReversalResponse();
         response.setInfoHeader(getField(fields, 0));
         response.setTerminalId(getField(fields, 1));
-        response.setSequenceNumber(parseSequence(getField(fields, 3)));
+        response.setRawSequenceField(getField(fields, 3));
+        response.setSequenceNumber(parseSequenceLenient(getField(fields, 3)));
         response.setResponseCode(getField(fields, 4));
+        response.setFieldCount(fields.length);
 
         return response;
     }
@@ -445,6 +447,12 @@ public class HyosungMessageParser {
     /**
      * Parses a sequence number string to int.
      */
+    /** F3 of a reversal reply is matched by {@link ReversalResponse#isAcceptedFor}; never fail on it. */
+    private int parseSequenceLenient(String value) {
+        if (value == null || !value.matches("[0-9]{1,9}")) return 0;
+        return Integer.parseInt(value);
+    }
+
     private int parseSequence(String value) {
         if (value == null || value.isEmpty()) {
             return 0;

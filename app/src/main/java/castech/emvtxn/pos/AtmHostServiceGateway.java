@@ -258,6 +258,12 @@ public final class AtmHostServiceGateway implements PosTerminalGateway {
             callback.onError(PosWire.ERR_INVALID_REQUEST, "no transaction to reverse");
             return;
         }
+        // REV-04 (6.2.28, settled item 5): the last transaction is not the last Type 85 sent
+        // (a newer one went out, or it never reached the host). The terminal will not send it.
+        if (hostService.isLastTransactionStale()) {
+            callback.onError(PosWire.ERR_INVALID_REQUEST, "Reversal not sent: a newer transaction has completed");
+            return;
+        }
         // One reversal at a time: a second wrapper installed over the first would
         // capture the first wrapper as its "original", restore the wrong listener,
         // and drop whichever result arrived second. Released when the result fires.

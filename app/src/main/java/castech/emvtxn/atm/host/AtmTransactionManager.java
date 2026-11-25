@@ -38,12 +38,33 @@ public class AtmTransactionManager {
 
     // State
     private final SequenceCounter sequenceNumber;   // SEQ-01: continues across restarts
+
+    /** DEBUG BUILDS ONLY: armed by DebugForceReversal; the next approval is reversed (one-shot). */
+    public static final java.util.concurrent.atomic.AtomicBoolean debugForceReversalOnce =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
     private TransactionRequest currentRequest;
     private TransactionResponse currentResponse;
     private final java.util.concurrent.atomic.AtomicBoolean transactionInProgress = new java.util.concurrent.atomic.AtomicBoolean(false);
 
     // Reversal tracking state
     private volatile boolean requestSentToHost;      // True after request sent, before response
+
+    /** REV-04 (6.2.28): last Type 85 sent + the lock shared by 85 writes and 86 guard+write. */
+    private final ReversalSendGuard sendGuard;
+
+    /** How the last reversal send ended (REV-04/REV-08). */
+    public enum ReversalOutcome {
+        /** Host acknowledged (F4 blank or 00, F3 ours). */
+        ACCEPTED,
+        /** Host answered with a parseable reply that is not an acceptance. Not retried automatically. */
+        REJECTED,
+        /** Not sent: a newer Type 85 or a batch close has gone out since (or none is recorded). */
+        STALE,
+        /** Connection error, timeout or unparseable reply. */
+        NO_REPLY
+    }
+
+    private volatile ReversalOutcome lastReversalOutcome;
     private volatile boolean approvalReceived;       // True if host approved the transaction
     private volatile boolean currentIsBalanceInquiry; // True while a balance inquiry is in flight
 
@@ -96,9 +117,35 @@ public class AtmTransactionManager {
      * @param sequenceCounter the STD1 terminal sequence source; {@link SequenceCounter#persistent} in the app
      */
     public AtmTransactionManager(ProcessorConfig config, CastleKeyManager keyManager, SequenceCounter sequenceCounter) {
+        // Tools/tests without a Context: a private in-memory guard (never the process-wide one).
+        this(config, keyManager, sequenceCounter, new ReversalSendGuard(LastSentSequence.inMemory()),
+                new AtmHostConnection(config));
+    }
+
+    /**
+     * @param lastSent the last Type 85 sequence handed to the host; {@link LastSentSequence#persistent} in the app
+     */
+    public AtmTransactionManager(ProcessorConfig config, CastleKeyManager keyManager,
+                                 SequenceCounter sequenceCounter, final LastSentSequence lastSent) {
+        // Review I2: one guard per process, shared by every manager the service ever builds.
+        this(config, keyManager, sequenceCounter, ReversalSendGuard.processWide(() -> lastSent),
+                new AtmHostConnection(config));
+    }
+
+    /** Test seam: an injected connection and a private guard. Package-private on purpose. */
+    AtmTransactionManager(ProcessorConfig config, CastleKeyManager keyManager,
+                          SequenceCounter sequenceCounter, LastSentSequence lastSent,
+                          AtmHostConnection connection) {
+        this(config, keyManager, sequenceCounter, new ReversalSendGuard(lastSent), connection);
+    }
+
+    private AtmTransactionManager(ProcessorConfig config, CastleKeyManager keyManager,
+                                  SequenceCounter sequenceCounter, ReversalSendGuard guard,
+                                  AtmHostConnection connection) {
         this.config = config;
         this.keyManager = keyManager;
-        this.connection = new AtmHostConnection(config);
+        this.connection = connection;
+        this.sendGuard = guard;
         this.builder = config.createMessageBuilder();
         this.parser = config.createMessageParser();
         this.emvTagEnhancer = new EmvTagEnhancer();
@@ -447,25 +494,10 @@ public class AtmTransactionManager {
                     // and Socket.isConnected() cannot see that FIN, so a socket left open by
                     // a health check would pass ensureConnected() and the 85 would be
                     // written into a dead pipe (see AtmHostConnection.connectFresh).
-                    connection.connectFresh();
-
-                    // Mark that we're sending to host - if we fail after this, may need reversal
-                    requestSentToHost = true;
-
-                    // Send to host — use protocol-appropriate path
-                    TransactionResponse response;
-                    AtmProtocol protocol = connection.getProtocol();
-                    if (protocol != null && config.isTritonProtocol()) {
-                        Log.d(TAG, "Using Triton transaction request");
-                        byte[] requestMsg = protocol.buildTransactionRequest(request);
-                        byte[] responseMsg = connection.sendAndReceiveRaw(requestMsg);
-                        connection.completeTritonHandshake();
-                        response = protocol.parseTransactionResponse(responseMsg);
-                        connection.disconnect();
-                    } else {
-                        Log.d(TAG, "Using Hyosung transaction request");
-                        response = connection.sendTransaction(request);
-                    }
+                    // REV-04 + review M1: connect, last-sent marker and send all under the guard
+                    // lock (connectAndSendType85), so a reversal on the shared connection can never
+                    // break this 85 after it is marked sent, and no stale reversal passes meanwhile.
+                    TransactionResponse response = connectAndSendType85(request, "withdrawal");
                     currentResponse = response;
 
                     // Clean response received — process and decide whether to keep or
@@ -506,8 +538,11 @@ public class AtmTransactionManager {
                     }
                     notifyError("Transaction failed: " + e.getMessage());
                 } finally {
-                    // Always disconnect - server closes connection after each transaction
-                    connection.disconnect();
+                    // Always disconnect - server closes connection after each transaction.
+                    // Under the guard lock so it never drops a reversal's socket mid-send (review M1).
+                    synchronized (sendGuard.lock()) {
+                        connection.disconnect();
+                    }
                     Log.d(TAG, "Disconnected after cash withdrawal");
                     transactionInProgress.set(false);
                 }
@@ -655,25 +690,10 @@ public class AtmTransactionManager {
                     // same reasoning as the withdrawal path: a connect-time failure must
                     // not arm a reversal for an 85 the host never received, and a socket
                     // left over from a health check must never be reused.
-                    connection.connectFresh();
-
-                    // Mark that we're sending to host - if we fail after this, may need reversal
-                    requestSentToHost = true;
-
-                    // Send to host — use protocol-appropriate path
-                    TransactionResponse response;
-                    AtmProtocol protocol = connection.getProtocol();
-                    if (protocol != null && config.isTritonProtocol()) {
-                        Log.d(TAG, "Using Triton balance inquiry request");
-                        byte[] requestMsg = protocol.buildTransactionRequest(request);
-                        byte[] responseMsg = connection.sendAndReceiveRaw(requestMsg);
-                        connection.completeTritonHandshake();
-                        response = protocol.parseTransactionResponse(responseMsg);
-                        connection.disconnect();
-                    } else {
-                        Log.d(TAG, "Using Hyosung balance inquiry request");
-                        response = connection.sendTransaction(request);
-                    }
+                    // REV-04 + review M1: connect, last-sent marker and send all under the guard
+                    // lock (connectAndSendType85), so a reversal on the shared connection can never
+                    // break this 85 after it is marked sent, and no stale reversal passes meanwhile.
+                    TransactionResponse response = connectAndSendType85(request, "balance inquiry");
                     currentResponse = response;
 
                     // Clean response received — processBalanceInquiryResponse already calls
@@ -715,8 +735,11 @@ public class AtmTransactionManager {
                     }
                     notifyError("Balance inquiry failed: " + e.getMessage());
                 } finally {
-                    // Always disconnect - server closes connection after each transaction
-                    connection.disconnect();
+                    // Always disconnect - server closes connection after each transaction.
+                    // Under the guard lock so it never drops a reversal's socket mid-send (review M1).
+                    synchronized (sendGuard.lock()) {
+                        connection.disconnect();
+                    }
                     Log.d(TAG, "Disconnected after balance inquiry");
                     transactionInProgress.set(false);
                 }
@@ -1291,19 +1314,24 @@ public class AtmTransactionManager {
                     Log.d(TAG, "Connecting for host totals request...");
                     connection.connect();
 
-                    // Send host totals request — protocol-appropriate path
+                    // Send host totals request — protocol-appropriate path. REV-04 settled item 3:
+                    // once a Type 87 goes out, nothing older may be reversed (marked before the
+                    // write, under the guard lock, since a lost reply may still have closed the batch).
                     HostTotalsResponse response;
-                    AtmProtocol protocol = connection.getProtocol();
-                    if (protocol != null && config.isTritonProtocol()) {
-                        Log.d(TAG, "Using Triton host totals request");
-                        byte[] requestMsg = protocol.buildHostTotalsRequest(
-                            config.getTerminalId(), 0, reset, 0, 0, 0, 0);
-                        byte[] responseMsg = connection.sendAndReceiveRaw(requestMsg);
-                        connection.completeTritonHandshake();
-                        response = protocol.parseHostTotalsResponse(responseMsg);
-                    } else {
-                        Log.d(TAG, "Using Hyosung host totals request");
-                        response = connection.sendHostTotalsRequest(reset);
+                    synchronized (sendGuard.lock()) {
+                        onHostTotalsSent();
+                        AtmProtocol protocol = connection.getProtocol();
+                        if (protocol != null && config.isTritonProtocol()) {
+                            Log.d(TAG, "Using Triton host totals request");
+                            byte[] requestMsg = protocol.buildHostTotalsRequest(
+                                config.getTerminalId(), 0, reset, 0, 0, 0, 0);
+                            byte[] responseMsg = connection.sendAndReceiveRaw(requestMsg);
+                            connection.completeTritonHandshake();
+                            response = protocol.parseHostTotalsResponse(responseMsg);
+                        } else {
+                            Log.d(TAG, "Using Hyosung host totals request");
+                            response = connection.sendHostTotalsRequest(reset);
+                        }
                     }
                     Log.d(TAG, "Host totals response: " + response);
 
@@ -1404,32 +1432,140 @@ public class AtmTransactionManager {
     }
 
     public boolean sendReversalDirect(ReversalRequest reversal) {
+        return sendReversalDirectOutcome(reversal) == ReversalOutcome.ACCEPTED;
+    }
+
+    /** {@link #sendReversalDirect} with the full outcome (REV-04/REV-08). */
+    public ReversalOutcome sendReversalDirectOutcome(ReversalRequest reversal) {
         if (reversal == null) {
             Log.w(TAG, "sendReversalDirect: null reversal request");
             lastReversalFailure = "no reversal request";
-            return false;
+            return finishReversal(ReversalOutcome.NO_REPLY);
         }
+        return finishReversal(sendAndClassify(reversal, "direct"));
+    }
+
+    /** Sends through the guard and classifies the result; sets {@link #lastReversalFailure}. */
+    private ReversalOutcome sendAndClassify(ReversalRequest reversal, String path) {
+        int original = reversal.getOriginalSequenceNumber();
         try {
             ReversalResponse response = sendReversalWithRetry(reversal);
-            if (response != null && response.isAccepted()) {
-                Log.d(TAG, "Reversal accepted (direct, responseCode="
-                        + response.getResponseCode() + ")");
+            if (response != null && response.isAcceptedFor(original)) {
+                Log.d(TAG, "Reversal accepted (" + path + ", responseCode=\""
+                        + response.getResponseCode() + "\")");
                 lastReversalFailure = null;
-                notifyReversalComplete(true);
-                return true;
-            } else {
-                String code = (response != null) ? response.getResponseCode() : "(null response)";
-                String desc = (response != null) ? response.getResponseDescription() : "no response object";
-                Log.w(TAG, "Reversal not accepted (direct) — responseCode=" + code + " (" + desc + ")");
-                lastReversalFailure = "host responded " + code + " (" + desc + ")";
-                notifyReversalComplete(false);
-                return false;
+                return ReversalOutcome.ACCEPTED;
             }
+            if (response == null) {
+                lastReversalFailure = "no response object";
+                return ReversalOutcome.NO_REPLY;
+            }
+            String code = response.getResponseCode() == null ? "" : response.getResponseCode();
+            String why = response.isAccepted()
+                    ? "reply names sequence \"" + response.getRawSequenceField() + "\", not " + original
+                    : response.getResponseDescription();
+            Log.w(TAG, "Reversal not accepted (" + path + ") responseCode=\"" + code + "\" (" + why + ")");
+            lastReversalFailure = "host responded \"" + code + "\" (" + why + ")";
+            return ReversalOutcome.REJECTED;
+        } catch (ReversalSendGuard.StaleReversalException e) {
+            Log.w(TAG, e.getMessage());
+            lastReversalFailure = "Not sent: newer transaction";
+            return ReversalOutcome.STALE;
         } catch (Exception e) {
-            Log.e(TAG, "Reversal direct send failed: " + e.getMessage());
+            Log.e(TAG, "Reversal " + path + " send failed: " + e.getMessage());
             lastReversalFailure = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
-            notifyReversalComplete(false);
-            return false;
+            return ReversalOutcome.NO_REPLY;
+        }
+    }
+
+    private ReversalOutcome finishReversal(ReversalOutcome o) {
+        lastReversalOutcome = o;
+        notifyReversalComplete(o == ReversalOutcome.ACCEPTED);
+        return o;
+    }
+
+    public ReversalOutcome getLastReversalOutcome() {
+        return lastReversalOutcome;
+    }
+
+    public ReversalSendGuard getSendGuard() {
+        return sendGuard;
+    }
+
+    /** The in-memory last transaction (register reversal path) is not the last Type 85 sent. */
+    public boolean isLastTransactionStale() {
+        TransactionRequest r = currentRequest;
+        return r != null && !sendGuard.mayReverse(r.getSequenceNumber());
+    }
+
+    /** Amount of the in-memory last transaction (register reversal banner); 0 if none. */
+    public long getLastTransactionAmountCents() {
+        TransactionRequest r = currentRequest;
+        return r == null ? 0 : r.getAmountCents();
+    }
+
+    /** Test seam for the register path. Package-private on purpose. */
+    void setLastTransactionForTest(TransactionRequest request, TransactionResponse response) {
+        this.currentRequest = request;
+        this.currentResponse = response;
+    }
+
+    /**
+     * Opens a fresh socket, records {@code request}'s sequence as the last Type 85 sent, and sends
+     * it, all holding the guard lock (REV-04, review M1). A connect failure throws before anything
+     * is marked: the host never received this 85, so no reversal may be armed for it.
+     */
+    TransactionResponse connectAndSendType85(TransactionRequest request, String kind) throws Exception {
+        synchronized (sendGuard.lock()) {
+            // Always a FRESH socket: the host closes its side after every exchange and
+            // Socket.isConnected() cannot see that FIN (see AtmHostConnection.connectFresh).
+            connection.connectFresh();
+            markType85Sent(request.getSequenceNumber());
+            // Mark that we're sending to host - if we fail after this, may need reversal
+            requestSentToHost = true;
+            AtmProtocol protocol = connection.getProtocol();
+            if (protocol != null && config.isTritonProtocol()) {
+                Log.d(TAG, "Using Triton " + kind + " request");
+                byte[] requestMsg = protocol.buildTransactionRequest(request);
+                byte[] responseMsg = connection.sendAndReceiveRaw(requestMsg);
+                connection.completeTritonHandshake();
+                TransactionResponse response = protocol.parseTransactionResponse(responseMsg);
+                connection.disconnect();
+                return response;
+            }
+            Log.d(TAG, "Using Hyosung " + kind + " request");
+            return connection.sendTransaction(request);
+        }
+    }
+
+    /** Test seam. Package-private on purpose. */
+    boolean wasRequestSentToHostForTest() {
+        return requestSentToHost;
+    }
+
+    /** Called holding the guard lock, after connect, just before a Type 85 is written. */
+    private void markType85Sent(int seq) {
+        sendGuard.markSent(seq);
+        if (reversalManager != null) {
+            try {
+                int n = reversalManager.markOlderStale(seq);
+                if (n > 0) Log.w(TAG, n + " older reversal record(s) marked STALE by Type 85 seq " + seq);
+            } catch (Throwable t) {
+                Log.w(TAG, "markOlderStale failed: " + t.getMessage());
+            }
+        }
+    }
+
+    /** A Type 87 is going out: clear the last sent sequence and retire every undelivered record. */
+    void onHostTotalsSent() {
+        sendGuard.onBatchClose();
+        if (reversalManager != null) {
+            try {
+                int n = reversalManager.markAllUndeliveredStale();
+                if (n > 0) Log.w(TAG, n + " reversal record(s) marked STALE by batch close");
+            } catch (Throwable t) {
+                Log.w(TAG, "markAllUndeliveredStale failed: " + t.getMessage());
+            }
         }
     }
 
@@ -1447,25 +1583,11 @@ public class AtmTransactionManager {
                 try {
                     ReversalRequest reversal = ReversalRequest.createFromTransaction(
                         currentRequest, currentResponse, reason);
-
-                    ReversalResponse response = sendReversalWithRetry(reversal);
-
-                    if (response != null && response.isAccepted()) {
-                        Log.d(TAG, "Reversal accepted (responseCode=" + response.getResponseCode() + ")");
-                        notifyReversalComplete(true);
-                    } else {
-                        // Surface enough detail to identify *why* the host rejected — we
-                        // were previously logging just "not accepted" which hides whether
-                        // it's a wire/parse issue or a real host-side decision.
-                        String code = (response != null) ? response.getResponseCode() : "(null response)";
-                        String desc = (response != null) ? response.getResponseDescription() : "no response object";
-                        Log.w(TAG, "Reversal not accepted — responseCode=" + code + " (" + desc + ")");
-                        notifyReversalComplete(false);
-                    }
-
+                    finishReversal(sendAndClassify(reversal, "register"));
                 } catch (Exception e) {
                     Log.e(TAG, "Reversal failed: " + e.getMessage());
-                    notifyReversalComplete(false);
+                    lastReversalFailure = e.getMessage();
+                    finishReversal(ReversalOutcome.NO_REPLY);
                 }
             }
         });
@@ -1475,14 +1597,23 @@ public class AtmTransactionManager {
      * Sends reversal with retry logic.
      */
     private ReversalResponse sendReversalWithRetry(ReversalRequest reversal)
-            throws AtmHostConnection.ConnectionException, HyosungMessageParser.ParseException {
+            throws AtmHostConnection.ConnectionException, HyosungMessageParser.ParseException,
+                   ReversalSendGuard.StaleReversalException {
 
         int maxRetries = config.getMaxReversalRetries();
+        int original = reversal.getOriginalSequenceNumber();
 
         for (int attempt = 1; attempt <= maxRetries; attempt++) {
             try {
-                Log.d(TAG, "Reversal attempt " + attempt + " of " + maxRetries);
-                return connection.sendReversal(reversal);
+                // REV-04: the guard and the write are atomic against a Type 85 write, and the
+                // check is repeated on every attempt.
+                synchronized (sendGuard.lock()) {
+                    if (!sendGuard.mayReverse(original)) {
+                        throw new ReversalSendGuard.StaleReversalException(original, sendGuard.lastSent());
+                    }
+                    Log.d(TAG, "Reversal attempt " + attempt + " of " + maxRetries);
+                    return connection.sendReversal(reversal);
+                }
             } catch (AtmHostConnection.ConnectionException e) {
                 if (attempt == maxRetries) {
                     throw e;
@@ -1529,10 +1660,19 @@ public class AtmTransactionManager {
                 scheduleKeyRenewal();
             }
 
-            // Clean approval — no reversal needed; clear the pre-persisted record
-            // (Dispense failure or customer cancel after this point will create
-            // a new reversal via storePendingReversalIfNeeded.)
-            clearPreSendReversal();
+            if (castech.emvtxn.BuildConfig.DEBUG && debugForceReversalOnce.getAndSet(false)
+                    && !reversalsSuppressedForCurrentTxn()) {
+                // DEBUG BUILDS ONLY (bench test, 2026-11-25): treat this approval as "failed after
+                // approval" so the pre-send record is promoted and drained exactly as in the field.
+                Log.w(TAG, "DEBUG: forcing a reversal of this approved transaction (seq "
+                        + (currentRequest != null ? currentRequest.getSequenceNumber() : -1) + ")");
+                promoteOrCreatePendingReversal(HyosungProtocol.REV_REASON_CUSTOMER_CANCEL);
+            } else {
+                // Clean approval — no reversal needed; clear the pre-persisted record
+                // (Dispense failure or customer cancel after this point will create
+                // a new reversal via storePendingReversalIfNeeded.)
+                clearPreSendReversal();
+            }
 
             notifyApproved(response);
 

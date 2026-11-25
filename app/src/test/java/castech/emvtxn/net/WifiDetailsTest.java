@@ -37,4 +37,27 @@ public class WifiDetailsTest {
         assertEquals("Wi-Fi signal: -55 dBm (good) · 2.4 GHz · channel 6", WifiDetails.line(-55, 2437));
         assertEquals("Wi-Fi signal: unknown · unknown band", WifiDetails.line(-127, 0));
     }
+
+    /** NET-03 (6.2.28): the Network Configuration card names the Wi-Fi network. */
+    @Test
+    public void lineWithNetworkName() {
+        assertEquals("Wi-Fi: Office · -70 dBm (fair) · 5 GHz · channel 36", WifiDetails.line("Office", -70, 5180));
+        assertEquals("Wi-Fi: Office · -70 dBm (fair) · 5 GHz · channel 36", WifiDetails.line("\"Office\"", -70, 5180));
+    }
+
+    /** NET-04: link speed and security, what the old raw dump showed (networkType WPA_PSK). */
+    @Test
+    public void lineWithLinkSpeedAndSecurity() {
+        assertEquals("Wi-Fi: Office · -58 dBm (good) · 5 GHz · channel 36 · 433 Mbps · WPA_PSK",
+                WifiDetails.line("Office", -58, 5180, 433, "WPA_PSK"));
+        assertEquals("Wi-Fi: Office · -58 dBm (good) · 5 GHz · channel 36",
+                WifiDetails.line("Office", -58, 5180, -1, null));
+    }
+
+    @Test
+    public void lineWithoutAUsableNameFallsBackToTheSignalLine() {
+        assertEquals("Wi-Fi signal: -55 dBm (good) · 2.4 GHz · channel 6", WifiDetails.line(null, -55, 2437));
+        assertEquals("Wi-Fi signal: -55 dBm (good) · 2.4 GHz · channel 6", WifiDetails.line("<unknown ssid>", -55, 2437));
+        assertEquals("Wi-Fi signal: -55 dBm (good) · 2.4 GHz · channel 6", WifiDetails.line("  ", -55, 2437));
+    }
 }

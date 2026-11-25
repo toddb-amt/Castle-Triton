@@ -41,7 +41,32 @@ public final class WifiDetails {
     }
 
     public static String line(int rssiDbm, int frequencyMhz) {
+        return "Wi-Fi signal: " + details(rssiDbm, frequencyMhz);
+    }
+
+    /**
+     * NET-03 (6.2.28): the same line led by the network name. Without a usable name (null, blank, or
+     * Android's {@code <unknown ssid>} placeholder) it falls back to {@link #line(int, int)}.
+     */
+    public static String line(String ssid, int rssiDbm, int frequencyMhz) {
+        String name = ssid == null ? "" : ssid.replace("\"", "").trim();
+        if (name.isEmpty() || "<unknown ssid>".equalsIgnoreCase(name)) return line(rssiDbm, frequencyMhz);
+        return "Wi-Fi: " + name + " · " + details(rssiDbm, frequencyMhz);
+    }
+
+    /**
+     * NET-04 (6.2.28): plus link speed (Mbps, ignored when &lt;= 0) and the security type Castles
+     * reports (networkType, e.g. WPA_PSK; ignored when blank).
+     */
+    public static String line(String ssid, int rssiDbm, int frequencyMhz, int linkMbps, String security) {
+        StringBuilder sb = new StringBuilder(line(ssid, rssiDbm, frequencyMhz));
+        if (linkMbps > 0) sb.append(" · ").append(linkMbps).append(" Mbps");
+        if (security != null && !security.trim().isEmpty()) sb.append(" · ").append(security.trim());
+        return sb.toString();
+    }
+
+    private static String details(int rssiDbm, int frequencyMhz) {
         int ch = channel(frequencyMhz);
-        return "Wi-Fi signal: " + signal(rssiDbm) + " · " + band(frequencyMhz) + (ch > 0 ? " · channel " + ch : "");
+        return signal(rssiDbm) + " · " + band(frequencyMhz) + (ch > 0 ? " · channel " + ch : "");
     }
 }

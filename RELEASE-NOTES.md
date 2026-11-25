@@ -48,6 +48,121 @@ Template:
 
 ---
 
+## 6.2.28 · 2026-11-25 · reversal safety (REV-03 to REV-08) and Network Configuration · base 6.2.27 · versionCode 90
+
+### Highlights
+**Reversal fix (read this first).** From 11/22 to 11/24 one field terminal re-sent a single reversal
+every 15 minutes for 51 hours, and 15 other customers' withdrawals were reversed. Two things combined:
+
+- The EFX switch acknowledges a reversal by echoing it with a blank response code. The app only
+  accepted "00", so it read every acknowledgement as a failure and kept re-sending.
+- The switch does not match a reversal to the original by the reference the terminal sends. It applies
+  each one to the terminal's newest withdrawal, so every late re-send reversed whoever had just used it.
+
+6.2.28 reads the acknowledgement correctly. It never sends a reversal once a newer transaction or a
+batch close has gone out, and it stops retrying on its own after 3 rounds. Staff now see a large
+banner in the middle of the screen while a transaction is being cancelled.
+
+Also in this release: the Network Configuration screen (Ethernet status, one card for Wi-Fi and
+Ethernet, buttons to the Android network settings).
+
+### What operators and customers will notice
+- **A centre banner during a cancellation, after a customer's transaction:**
+  - Amber, "CANCELLING TRANSACTION / Please wait".
+  - Then red, "TRANSACTION CANCELLED / This transaction did not go through / The customer was not
+    charged."
+  - Or red, "CANCELLATION NOT COMPLETED / CALL SUPPORT / The customer may have been charged."
+  - Every banner shows the original amount and time. The red ones beep and stay until OK is pressed.
+  - The banner also shows for Admin Retry or Process Reversals and for a register-initiated reversal.
+  - Background retries and the start-up check stay silent.
+- **New wording,** with no "TFI" and no phone number on screen:
+  - The top banner says "A previous transaction could not be cancelled. CALL SUPPORT."
+  - Or, at the safety stop, "OUT OF SERVICE. CALL SUPPORT."
+  - The customer wait message is "Please wait. Processing a previous transaction."
+- **Admin reversal list:** a record that can no longer be sent shows "Not sent: newer transaction" in
+  red. Its Retry button is disabled; a Super Admin resolves it as before.
+- **Safety stop:** two undelivered reversals (failed or not sent) still put the terminal out of service
+  until resolved. One alone does not.
+- **Register (POS):** a reversal request for a transaction that is no longer the last one sent is
+  answered with `invalid_request`, "Reversal not sent: a newer transaction has completed".
+- **Network Configuration:**
+  - Ethernet icon in the status bar.
+  - One Network Configuration card with live IP, DNS and MAC.
+  - Buttons open the Android Wi-Fi and Ethernet settings.
+
+### Fixes
+**Host / reversal**
+- **Acknowledgement misread.** Every reversal acknowledgement from the EFX switch was treated as a
+  failure and the reversal was re-sent. A reply with the reversal echoed and a blank or "00" code is now
+  accepted; any other code is a rejection. REV-08.
+- **Late reversals.** A reversal could be sent after newer transactions and land on another customer's
+  withdrawal. Now a reversal goes out only while its own transaction is the last one sent to the host
+  (remembered across restarts). Older records become "not sent" the moment a newer transaction or a
+  batch close goes out. If nothing is remembered yet (first start after the update), old records are
+  not sent. REV-04.
+- **No retry limit.** Retrying had no limit. The 15-minute tick, network recovery and start-up now get
+  3 rounds in total per reversal, then stop; Admin Retry still works. A clear rejection from the host is
+  not retried on its own. REV-05.
+- **Safety stop.** It now counts failed and not-sent reversals together, so the new rule cannot
+  silently switch it off. REV-06.
+- **A reversal could break a withdrawal in flight.** The withdrawal's connection was opened before
+  the reversal lock was taken, so a reversal sent at the same instant on the shared connection could
+  break the withdrawal after it was marked sent. The terminal would then reverse a withdrawal the switch
+  never received, and the switch applies that to the previous customer. Connect, mark and send now
+  happen under one lock. REV-04.
+- **Crash during a transaction.** A crash between sending a withdrawal and its reply left a record that
+  was never handled. At start-up it is now sent as a timeout reversal if it was the last transaction
+  sent, otherwise marked not sent. REV-04.
+
+**Admin / Other**
+- The Network Configuration card (see above).
+
+### Security / PCI
+- The reversal request log no longer includes the EMV field (F9). The reply's fields (no card data)
+  are logged at INFO so the next problem is visible. REV-07.
+
+### Known issues and deferred
+- **The "+1" case.** A withdrawal lost on the way to the host is still reversed by the terminal, which
+  cannot tell "never arrived" from "reply lost". The processor's MUX then applies that reversal to the
+  previous withdrawal. Only the MUX can refuse it; a guard there is being designed with the MUX team.
+- **Matching reference.** Putting the host's own reference in the reversal, so the switch can match it
+  exactly, waits for EFX (6.2.29 candidate).
+- **Paper-out wording.** The paper-out notices still contain dashes (outside this release's reversal
+  wording scope).
+
+### Verification
+- **Unit tests (new):**
+  - `ReversalReplyAcceptanceTest` 10, including the exact 29-byte switch reply from the 11/25 bench test.
+  - `ReversalSendGuardTest` 9.
+  - `AtmTransactionManagerReversalGuardTest` 8, including an incident replay: a reversal for seq 70
+    after seq 71 went out writes nothing.
+  - `ReversalStaleRecordTest` 3, `ReversalRetryPolicyTest` 13, `ReversalBannerPolicyTest` 7.
+  - Plus `ReversalGatePolicyTest` and `ReversalProgressTest` additions.
+- **Full suite:** passes apart from the 3 failures already on main (`EmvTagEnhancerTest` ×2,
+  `testProcessorConfigDns`).
+- **Bench, 11/25, before the fix:** a forced reversal on the live EFX bench confirmed the switch's
+  blank-code acknowledgement and that the processor applied it once.
+- **Bench, 11/25, the 6.2.28 build:** a forced reversal of an approved $10 withdrawal, live on EFX.
+  - The banner went amber, then "TRANSACTION CANCELLED".
+  - One Type 86 was sent. The reply `F2="86" F3="0004" F4=""` named our sequence and was accepted at
+    the first attempt; the record cleared.
+  - The processor shows exactly one reversal.
+  - The request log no longer contains the EMV field.
+
+### Upgrade notes
+- Plain-install CasHUB push, as usual. No new CasHUB parameter.
+- **Reversals stored before the update. Check the fleet before the push.**
+  - On first start, 6.2.28 has no record of the last transaction sent, so every reversal already
+    stored becomes "Not sent: newer transaction" and is never sent.
+  - One such record keeps the terminal in service, with the top banner.
+  - **Two or more records put the terminal OUT OF SERVICE at first start**, until a Super Admin
+    resolves them after checking with the processor. This also covers one failed record plus one
+    still waiting.
+  - Before pushing, list the terminals that hold reversal records (Admin, or the MyView reversal
+    alert) and resolve or plan for them, so no merchant is surprised by an outage.
+
+---
+
 ## 6.2.27 · 2026-11-10 · automatic batch close at a set time (BATCH-01) · base 6.2.26 · versionCode 89
 
 ### Highlights

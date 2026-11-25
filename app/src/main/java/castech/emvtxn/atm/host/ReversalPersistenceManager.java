@@ -328,6 +328,18 @@ public class ReversalPersistenceManager {
         savePendingReversals(pending);
     }
 
+    /** REV-05: stores the record's automatic-round count. */
+    public synchronized void setAutoRounds(String transactionId, int rounds) {
+        List<PendingReversal> pending = getPendingReversals();
+        for (PendingReversal rev : pending) {
+            if (rev.getTransactionId().equals(transactionId)) {
+                rev.setAutoRounds(rounds);
+                savePendingReversals(pending);
+                return;
+            }
+        }
+    }
+
     /** Records WHY the last attempt failed without counting another attempt (Admin diagnostics). */
     public void noteAttemptFailure(String transactionId, String errorMessage) {
         if (errorMessage == null) return;
@@ -341,6 +353,46 @@ public class ReversalPersistenceManager {
         savePendingReversals(pending);
     }
 
+    /**
+     * REV-04: the status a record should take once {@code lastSent} is the last Type 85 sent
+     * ({@code lastSent == 0}: a batch close / unknown, so every sequence is older). Returns null
+     * when the record is left alone: in-flight PRESEND records (the startup sweep owns orphans),
+     * records already STALE, and the record for the last sent sequence itself.
+     */
+    public static String staleStatusFor(String status, int seq, int lastSent) {
+        if (status == null) return null;
+        if (PendingReversal.STATUS_PENDING_PRESEND.equals(status)) return null;
+        if (PendingReversal.STATUS_STALE.equals(status)) return null;
+        if (lastSent != 0 && seq == lastSent) return null;
+        boolean undelivered = isDrainableStatus(status) || PendingReversal.STATUS_PROCESSING.equals(status);
+        return undelivered ? PendingReversal.STATUS_STALE : null;
+    }
+
+    /** A Type 85 for {@code lastSentSeq} is going out: every older undelivered record becomes STALE. */
+    public synchronized int markOlderStale(int lastSentSeq) {
+        return markStale(lastSentSeq, "type85 seq=" + lastSentSeq);
+    }
+
+    /** A Type 87 is going out: every undelivered record becomes STALE. */
+    public synchronized int markAllUndeliveredStale() {
+        return markStale(0, "type87");
+    }
+
+    private int markStale(int lastSent, String why) {
+        List<PendingReversal> pending = getPendingReversals();
+        int n = 0;
+        for (PendingReversal rev : pending) {
+            String next = staleStatusFor(rev.getStatus(), rev.getSequenceNumber(), lastSent);
+            if (next == null) continue;
+            rev.setStatus(next);
+            rev.setLastError(PendingReversal.STALE_DETAIL);
+            journal.appendEvent("stale", rev, why);
+            n++;
+        }
+        if (n > 0) savePendingReversals(pending);
+        return n;
+    }
+
     /** Finds one pending record by id, or null. */
     public PendingReversal findPendingReversal(String transactionId) {
         if (transactionId == null) return null;
@@ -350,16 +402,24 @@ public class ReversalPersistenceManager {
         return null;
     }
 
-    /** Puts a FAILED record back to PENDING for an operator/background retry — no attempt counted. */
-    public void markForRetry(String transactionId) {
+    /**
+     * Puts a record back to PENDING for an operator retry, without counting an attempt. A STALE
+     * record is never put back (REV-04). Returns false when nothing was changed.
+     */
+    public boolean markForRetry(String transactionId) {
         List<PendingReversal> pending = getPendingReversals();
         for (PendingReversal rev : pending) {
             if (rev.getTransactionId().equals(transactionId)) {
+                if (PendingReversal.STATUS_STALE.equals(rev.getStatus())) {
+                    Log.w(TAG, "markForRetry refused: " + transactionId + " is STALE");
+                    return false;
+                }
                 rev.setStatus(PendingReversal.STATUS_PENDING);
-                break;
+                savePendingReversals(pending);
+                return true;
             }
         }
-        savePendingReversals(pending);
+        return false;
     }
 
     /**
@@ -557,6 +617,16 @@ public class ReversalPersistenceManager {
         /** Reversal failed after all retries. */
         public static final String STATUS_FAILED = "failed";
 
+        /**
+         * REV-04 (6.2.28): never sent, because a newer Type 85 or a batch close went out after
+         * it. Never retried (automatic or Admin Retry); counts toward the safety stop until a
+         * Super Admin resolves it.
+         */
+        public static final String STATUS_STALE = "stale";
+
+        /** Admin text for a STALE record. */
+        public static final String STALE_DETAIL = "Not sent: newer transaction";
+
         // ---- Per-destination upload tracking (task #5, UP_TYPE pattern) ----
         // Mirrors BlueVerse's UP_TYPE enum + SetUploadedIndex / GetUploadLastIndex
         // (see HYOSUNG_BLUEVERSE_REVERSE_ENGINEERING_FINDINGS.md §3). A single
@@ -600,6 +670,8 @@ public class ReversalPersistenceManager {
         private long createdTime;
         private long lastAttemptTime;
         private int attemptCount;
+        /** REV-05: automatic retry rounds used (tick, network recovery, boot); max 3. */
+        private int autoRounds;
         private String status;
         private String lastError;
 
@@ -652,6 +724,9 @@ public class ReversalPersistenceManager {
 
         public long getLastAttemptTime() { return lastAttemptTime; }
         public void setLastAttemptTime(long lastAttemptTime) { this.lastAttemptTime = lastAttemptTime; }
+
+        public int getAutoRounds() { return autoRounds; }
+        public void setAutoRounds(int autoRounds) { this.autoRounds = autoRounds; }
 
         public int getAttemptCount() { return attemptCount; }
         public void setAttemptCount(int attemptCount) { this.attemptCount = attemptCount; }
@@ -757,6 +832,7 @@ public class ReversalPersistenceManager {
                 obj.put("createdTime", createdTime);
                 obj.put("lastAttemptTime", lastAttemptTime);
                 obj.put("attemptCount", attemptCount);
+                obj.put("autoRounds", autoRounds);
                 obj.put("status", status);
                 obj.put("lastError", lastError);
 
@@ -797,6 +873,7 @@ public class ReversalPersistenceManager {
             rev.createdTime = obj.optLong("createdTime", 0);
             rev.lastAttemptTime = obj.optLong("lastAttemptTime", 0);
             rev.attemptCount = obj.optInt("attemptCount", 0);
+            rev.autoRounds = obj.optInt("autoRounds", 0);
             rev.status = obj.optString("status", STATUS_PENDING);
             rev.lastError = obj.optString("lastError", "");
 

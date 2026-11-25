@@ -140,12 +140,14 @@
                 android:background="#CCCCCC"
                 android:layout_marginBottom="16dp"/>
 
-            <!-- Network Section (6.2.10): transport in use, SIM/carrier, APN, registration — read-only -->
+            <!-- Network Configuration (NET-03, 6.2.28; was "Network" 6.2.10 + "WiFi Configuration"):
+                 live status (refreshes itself: on resume and on network changes) and one button per
+                 native settings page. No Refresh button and no switches of ours (owner decision). -->
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:id="@+id/hdrNetwork"
-                android:text="Network"
+                android:text="Network Configuration"
                 android:textSize="18sp"
                 android:textStyle="bold"
                 android:textColor="@color/colorPrimary"
@@ -158,6 +160,36 @@
                 android:text="Reading network state…"
                 android:textSize="14sp"
                 android:textColor="#333333"
+                android:paddingBottom="8dp"/>
+
+            <Button
+                android:id="@+id/btnWifiSettings"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Wi-Fi settings"
+                android:textSize="16sp"/>
+
+            <Button
+                android:id="@+id/btnEthernetSettings"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Ethernet settings"
+                android:textSize="16sp"/>
+
+            <Button
+                android:id="@+id/btnMobileSettings"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Mobile network settings"
+                android:textSize="16sp"
+                android:layout_marginBottom="4dp"/>
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Each button opens the terminal's own settings page. Ethernet is for the LAN cradle: turn it on there, and give the cradle its own power."
+                android:textSize="12sp"
+                android:textColor="#666666"
                 android:paddingBottom="4dp"/>
 
             <TextView
@@ -367,69 +399,6 @@
                 android:textSize="12sp"
                 android:backgroundTint="#FF9800"
                 android:layout_marginBottom="16dp"/>
-
-            <View
-                android:layout_width="match_parent"
-                android:layout_height="1dp"
-                android:background="#CCCCCC"
-                android:layout_marginBottom="16dp"/>
-
-            <!-- WiFi Configuration Section -->
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:id="@+id/hdrWifi"
-                android:text="WiFi Configuration"
-                android:textSize="18sp"
-                android:textStyle="bold"
-                android:textColor="@color/colorPrimary"
-                android:paddingBottom="8dp"/>
-
-            <TextView
-                android:id="@+id/txvWifiStatus"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="WiFi status: unknown"
-                android:textSize="14sp"
-                android:fontFamily="monospace"
-                android:paddingBottom="8dp"/>
-
-            <Button
-                android:id="@+id/btnWifiSettings"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="Wi-Fi settings"
-                android:textSize="16sp"
-                android:layout_marginBottom="8dp"/>
-
-            <TextView
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="Opens the terminal's Wi-Fi list: pick a network, enter its password, press DONE."
-                android:textSize="12sp"
-                android:textColor="#666666"
-                android:paddingBottom="8dp"/>
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="horizontal"
-                android:gravity="center_vertical"
-                android:paddingBottom="8dp">
-
-                <Button
-                    android:id="@+id/btnWifiStatus"
-                    android:layout_width="0dp"
-                    android:layout_weight="1"
-                    android:layout_height="wrap_content"
-                    android:text="Refresh Status"
-                    android:textSize="14sp"
-                    android:layout_marginEnd="8dp"/>
-
-                <View
-                    android:layout_width="120dp"
-                    android:layout_height="1dp"/>
-            </LinearLayout>
 
             <View
                 android:layout_width="match_parent"
