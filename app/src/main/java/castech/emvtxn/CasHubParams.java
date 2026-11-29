@@ -123,8 +123,8 @@ public final class CasHubParams {
      * re-applied on every startup, so a CasHUB-managed terminal never needs local
      * entry. Recognized JSON keys mirror KmsConfigStore: host_address, host_port,
      * terminal_id, processor_type, protocol_type, use_flat_fee, flat_fee,
-     * percentage_fee, min_amount, max_amount, tips_enabled, tip_presets (TIP-02, 6.2.20),
-     * swipe_enabled — plus the POS-mode keys pos_enabled,
+     * percentage_fee, min_amount, max_amount, tips_enabled, tip_presets (TIP-02, 6.2.20), tip_rounding (TIP-03, 6.2.22),
+     * swipe_enabled, receipt_printing (RCPT-04, 6.2.21), auto_batch_time (BATCH-01, 6.2.27) — plus the POS-mode keys pos_enabled,
      * pos_proxy_url, pos_terminal_access_key (see {@link #applyToConfigDetailed}) and,
      * since 6.2.10, the cellular APN keys apn, apn_name, apn_user, apn_password,
      * apn_auth_type, apn_protocol (see {@link castech.emvtxn.net.ApnParams}).
@@ -244,7 +244,10 @@ public final class CasHubParams {
         Log.w(TAG, "Applied CasHUB central config: host=" + GlobalPara.atmHostAddress
                 + " port=" + GlobalPara.atmHostPort + " tid=" + GlobalPara.atmTerminalId
                 + " processor=" + GlobalPara.atmProcessorType
-                + " tips=" + (GlobalPara.atmTipsEnabled ? "on" : "off") + " swipe=" + (GlobalPara.atmSwipeEnabled ? "on" : "off")
+                + " tips=" + (GlobalPara.atmTipsEnabled ? "on" : "off") + " tipRounding=" + GlobalPara.atmTipRounding.toParam()
+                + " swipe=" + (GlobalPara.atmSwipeEnabled ? "on" : "off")
+                + " receipt=" + (GlobalPara.atmReceiptPrinting ? "on" : "off")
+                + " autoBatch=" + GlobalPara.atmAutoBatchTime.toParam()
                 + " min=" + GlobalPara.atmMinAmount + " max=" + GlobalPara.atmMaxAmount);
         return new Applied(true, posDiff, reportingChanged);
     }

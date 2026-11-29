@@ -22,9 +22,16 @@ public final class DetailReport {
 
     public static final class Header {
         public final int batchId; public final long openedAtMillis; public final long printedAtMillis; public final String terminalId;
+        /** BATCH-01: 0 and null for the open batch. */
+        public final long closedAtMillis; public final castech.emvtxn.atm.BatchClose close;
         public Header(int batchId, long openedAtMillis, long printedAtMillis, String terminalId) {
+            this(batchId, openedAtMillis, printedAtMillis, terminalId, 0L, null);
+        }
+        public Header(int batchId, long openedAtMillis, long printedAtMillis, String terminalId,
+                      long closedAtMillis, castech.emvtxn.atm.BatchClose close) {
             this.batchId = batchId; this.openedAtMillis = openedAtMillis; this.printedAtMillis = printedAtMillis;
             this.terminalId = terminalId == null ? "" : terminalId;
+            this.closedAtMillis = closedAtMillis; this.close = close;
         }
     }
 
@@ -63,6 +70,10 @@ public final class DetailReport {
         line(b, RULE);
         line(b, pair(full.format(new Date(h.printedAtMillis)), "Batch #: " + String.format(Locale.US, "%03d", h.batchId)));
         line(b, pair("TID " + cut(h.terminalId, 8), "Opened " + shortF.format(new Date(h.openedAtMillis))));
+        if (h.close != null) {   // BATCH-01: a closed batch says when and how
+            line(b, "Closed " + shortF.format(new Date(h.closedAtMillis)) + (h.close.automatic ? "  Auto-closed" : ""));
+            if (!h.close.hostReset) line(b, "Host totals not reset");
+        }
         line(b, THIN);
 
         List<ReportRow> approved = new ArrayList<>();
@@ -118,6 +129,12 @@ public final class DetailReport {
         line(b, String.format(Locale.US, "%-11s%5d   %-9s%4d", "Declined", s.declined, "Cancelled", s.cancelled));
         line(b, String.format(Locale.US, "%-13s%3d   %-9s%4d", "Bal Inquiries", s.balanceInquiries, "Reversed", s.reversed));
         line(b, RULE);
+        if (h.close != null && h.close.host != null) {   // BATCH-01: the processor's totals at the close
+            line(b, "PROCESSOR TOTALS (at close)");
+            line(b, sum("Withdrawals", h.close.host.withdrawals, h.close.host.cashDispensedCents));
+            line(b, sum(" Surcharges", -1, h.close.host.surchargesCents));
+            line(b, RULE);
+        }
         line(b, "Terminal record - processor");
         line(b, "totals govern");
         line(b, center("END OF REPORT"));

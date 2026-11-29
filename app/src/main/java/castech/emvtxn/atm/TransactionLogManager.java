@@ -20,7 +20,7 @@ public class TransactionLogManager extends SQLiteOpenHelper implements castech.e
 
     // Database configuration
     private static final String DATABASE_NAME = "atm_transactions.db";
-    private static final int DATABASE_VERSION = 3;   // 2 (6.2.11): report columns + batches; 3 (6.2.13): breakdown + push columns
+    private static final int DATABASE_VERSION = 4;   // 2 (6.2.11): report columns + batches; 3 (6.2.13): breakdown + push columns; 4 (6.2.27): how a batch closed
 
     // Table name
     private static final String TABLE_TRANSACTIONS = "transactions";
@@ -76,7 +76,22 @@ public class TransactionLogManager extends SQLiteOpenHelper implements castech.e
     private static final String SQL_CREATE_BATCHES =
             "CREATE TABLE IF NOT EXISTS " + TABLE_BATCHES + " (" +
             "id INTEGER PRIMARY KEY, opened_at INTEGER NOT NULL, closed_at INTEGER DEFAULT 0, " +
-            "withdrawals INTEGER DEFAULT 0, amount_cents INTEGER DEFAULT 0, fee_cents INTEGER DEFAULT 0, tip_cents INTEGER DEFAULT 0)";
+            "withdrawals INTEGER DEFAULT 0, amount_cents INTEGER DEFAULT 0, fee_cents INTEGER DEFAULT 0, tip_cents INTEGER DEFAULT 0, " +
+            "close_kind TEXT DEFAULT 'manual', host_reset INTEGER DEFAULT 1, host_withdrawals INTEGER, host_bi INTEGER, " +
+            "host_transfers INTEGER, host_noncash INTEGER, host_total INTEGER, host_cash_cents INTEGER, " +
+            "host_noncash_cents INTEGER, host_surcharge_cents INTEGER)";
+    // BATCH-01 (6.2.27): how a batch closed; NULL host_* = processor totals not known
+    private static final String[] V4_DDL = {
+            "ALTER TABLE " + TABLE_BATCHES + " ADD COLUMN close_kind TEXT DEFAULT 'manual'",
+            "ALTER TABLE " + TABLE_BATCHES + " ADD COLUMN host_reset INTEGER DEFAULT 1",
+            "ALTER TABLE " + TABLE_BATCHES + " ADD COLUMN host_withdrawals INTEGER",
+            "ALTER TABLE " + TABLE_BATCHES + " ADD COLUMN host_bi INTEGER",
+            "ALTER TABLE " + TABLE_BATCHES + " ADD COLUMN host_transfers INTEGER",
+            "ALTER TABLE " + TABLE_BATCHES + " ADD COLUMN host_noncash INTEGER",
+            "ALTER TABLE " + TABLE_BATCHES + " ADD COLUMN host_total INTEGER",
+            "ALTER TABLE " + TABLE_BATCHES + " ADD COLUMN host_cash_cents INTEGER",
+            "ALTER TABLE " + TABLE_BATCHES + " ADD COLUMN host_noncash_cents INTEGER",
+            "ALTER TABLE " + TABLE_BATCHES + " ADD COLUMN host_surcharge_cents INTEGER" };
 
     // Create table SQL
     private static final String SQL_CREATE_TABLE =
@@ -184,6 +199,13 @@ public class TransactionLogManager extends SQLiteOpenHelper implements castech.e
                         + " WHERE " + COL_SALE_CENTS + " = 0");
             } catch (Exception e) {
                 Log.w(TAG, "sale_cents backfill skipped: " + e.getMessage());
+            }
+        }
+        if (oldVersion < 4) {
+            // A v1 database got the batches table in the v2 step from SQL_CREATE_BATCHES, which
+            // already has these columns; each ALTER then fails harmlessly.
+            for (String ddl : V4_DDL) {
+                try { db.execSQL(ddl); } catch (Exception e) { Log.w(TAG, "migration step skipped: " + e.getMessage()); }
             }
         }
     }
@@ -686,8 +708,13 @@ public class TransactionLogManager extends SQLiteOpenHelper implements castech.e
         }
     }
 
-    /** Close the open batch with its summary snapshot; open the next; prune. Returns the NEW batch id. */
+    /** A clerk's Close Batch (after the processor reset its totals). Returns the NEW batch id. */
     public synchronized int closeCurrentBatch(castech.emvtxn.atm.report.DetailReport.Summary s) {
+        return closeCurrentBatch(s, BatchClose.manual());
+    }
+
+    /** Close the open batch with its summary snapshot and how it closed; open the next; prune. Returns the NEW batch id. */
+    public synchronized int closeCurrentBatch(castech.emvtxn.atm.report.DetailReport.Summary s, BatchClose how) {
         int current = currentBatchId();
         int next = BatchMath.nextBatchId(current);
         SQLiteDatabase db = getWritableDatabase();
@@ -699,6 +726,18 @@ public class TransactionLogManager extends SQLiteOpenHelper implements castech.e
             close.put("amount_cents", s.amountCents);
             close.put("fee_cents", s.feeCents);
             close.put("tip_cents", s.tipCents);
+            close.put("close_kind", how.automatic ? "auto" : "manual");
+            close.put("host_reset", how.hostReset ? 1 : 0);
+            if (how.host != null) {
+                close.put("host_withdrawals", how.host.withdrawals);
+                close.put("host_bi", how.host.balanceInquiries);
+                close.put("host_transfers", how.host.transfers);
+                close.put("host_noncash", how.host.nonCash);
+                close.put("host_total", how.host.total);
+                close.put("host_cash_cents", how.host.cashDispensedCents);
+                close.put("host_noncash_cents", how.host.nonCashCents);
+                close.put("host_surcharge_cents", how.host.surchargesCents);
+            }
             db.update(TABLE_BATCHES, close, "id = ?", new String[] { String.valueOf(current) });
             ContentValues open = new ContentValues();
             open.put("id", next);
@@ -718,6 +757,51 @@ public class TransactionLogManager extends SQLiteOpenHelper implements castech.e
         }
         Log.w(TAG, "Batch " + current + " closed; batch " + next + " opened");
         return next;
+    }
+
+    /** A closed batch as the Detail Report shows it (BATCH-01). */
+    public static final class ClosedBatch {
+        public final int id;
+        public final long openedAt, closedAt;
+        public final BatchClose close;
+
+        public ClosedBatch(int id, long openedAt, long closedAt, BatchClose close) {
+            this.id = id;
+            this.openedAt = openedAt;
+            this.closedAt = closedAt;
+            this.close = close;
+        }
+    }
+
+    /** The most recently closed batch, or null when none has been closed (or it was pruned). */
+    public synchronized ClosedBatch lastClosedBatch() {
+        Cursor c = getReadableDatabase().rawQuery("SELECT id, opened_at, closed_at, close_kind, host_reset, "
+                + "host_withdrawals, host_bi, host_transfers, host_noncash, host_total, host_cash_cents, "
+                + "host_noncash_cents, host_surcharge_cents FROM " + TABLE_BATCHES
+                + " WHERE closed_at > 0 ORDER BY id DESC LIMIT 1", null);
+        try {
+            if (!c.moveToFirst()) return null;
+            BatchClose.HostTotals host = c.isNull(5) ? null : new BatchClose.HostTotals(
+                    c.getInt(5), c.getInt(6), c.getInt(7), c.getInt(8), c.getInt(9),
+                    c.getLong(10), c.getLong(11), c.getLong(12));
+            boolean automatic = "auto".equals(c.getString(3));
+            boolean hostReset = c.isNull(4) || c.getInt(4) != 0;
+            return new ClosedBatch(c.getInt(0), c.getLong(1), c.getLong(2), new BatchClose(automatic, hostReset, host));
+        } finally {
+            c.close();
+        }
+    }
+
+    /** Rows in the batch the processor answered (approved or declined); 0 means an empty batch for BATCH-01. */
+    public synchronized int countHostAnswered(int batchId) {
+        Cursor c = getReadableDatabase().rawQuery("SELECT COUNT(*) FROM " + TABLE_TRANSACTIONS
+                + " WHERE " + COL_BATCH_ID + " = ? AND " + COL_RESULT + " IN (?, ?)",
+                new String[] { String.valueOf(batchId), TransactionLog.RESULT_APPROVED, TransactionLog.RESULT_DECLINED });
+        try {
+            return c.moveToFirst() ? c.getInt(0) : 0;
+        } finally {
+            c.close();
+        }
     }
 
     public List<TransactionLog> getTransactionsForBatch(int batchId) {

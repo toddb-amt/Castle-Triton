@@ -284,8 +284,10 @@ public class AtmHostConnection {
         // Field-wise rendering with Track 2 / EMV 5A-57 / PIN block masked: a Type 86
         // echoes the original 85's EMV TLV, so a raw hex dump put the full PAN and
         // Track 2 in logcat. Everything the MUX team needs to see stays readable.
+        // REV-07 (6.2.28): fields 0-8 only. F9 is the original 85's EMV data and is never
+        // logged; release builds keep Log.d.
         Log.d(TAG, "[" + config.getName() + "] Reversal REQ: "
-                + castech.emvtxn.LogMask.std1(requestMessage));
+                + castech.emvtxn.LogMask.std1Fields(requestMessage, 8));
 
         byte[] responseMessage = sendAndReceive(requestMessage);
 
@@ -295,7 +297,17 @@ public class AtmHostConnection {
         Log.d(TAG, "[" + config.getName() + "] Reversal RSP: "
                 + castech.emvtxn.LogMask.std1(responseMessage));
 
-        ReversalResponse response = parser.parseReversalResponse(responseMessage);
+        ReversalResponse response;
+        try {
+            response = parser.parseReversalResponse(responseMessage);
+        } catch (HyosungMessageParser.ParseException e) {
+            Log.i(TAG, "[" + config.getName() + "] Reversal reply not parseable ("
+                    + e.getMessage() + "): " + castech.emvtxn.LogMask.std1Fields(responseMessage, 4));
+            throw e;
+        }
+        // REV-07: what the host actually answered, at INFO, so a blank F4 is visible.
+        Log.i(TAG, "[" + config.getName() + "] Reversal reply: " + response.describeReply()
+                + " bytes=" + responseMessage.length);
 
         // Complete handshake
         completeHandshake();

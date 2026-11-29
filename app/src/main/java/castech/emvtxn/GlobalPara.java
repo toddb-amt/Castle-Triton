@@ -131,8 +131,14 @@ public class GlobalPara
 	public static volatile boolean atmTipsEnabled = false;
 	/** TIP-02 (6.2.20): the three suggested tips, from CasHUB {@code tip_presets}; 10%, 15%, 20% unless pushed. */
 	public static volatile TipPresets atmTipPresets = TipPresets.DEFAULT;
+	/** TIP-03 (6.2.22): CasHUB {@code tip_rounding}; none unless pushed (nickel / dollar round every tip so the tender has no pennies). */
+	public static volatile TipRounding atmTipRounding = TipRounding.NONE;
 	/** MSR-01 (6.2.14): CasHUB `swipe_enabled`, default ON. Off → every swipe is refused at the terminal. */
 	public static volatile boolean atmSwipeEnabled = true;
+	/** RCPT-04 (6.2.21): CasHUB `receipt_printing`, default ON. Off → no slip is printed after a transaction (the screen is the record; Reprint Receipt and the reports still print). */
+	public static volatile boolean atmReceiptPrinting = true;
+	/** BATCH-01 (6.2.27): CasHUB {@code auto_batch_time}; off unless pushed (HH:mm = close the batch by itself once a day at that local time). */
+	public static volatile AutoBatchTime atmAutoBatchTime = AutoBatchTime.OFF;
 	public static double atmFlatFeeAmount = 3.00;
 	public static double atmPercentageFee = 0.0;
 
@@ -259,7 +265,12 @@ public class GlobalPara
 	public static volatile boolean atmBalanceInquiryMode = false;
 
 	// Transaction in progress flag - prevents starting new transaction while one is active
-	public static boolean atmTransactionInProgress = false;
+	public static volatile boolean atmTransactionInProgress = false;
+
+	// KEY-02: true while the pager shows a resting page (GlobalDef.isRestingPage). The idle key
+	// watch renews only then: atmTransactionInProgress is set at card detection, so a customer
+	// on the menu or amount screen looked idle and a renewal could start under them.
+	public static volatile boolean terminalAtRestingPage = true;
 
 	/**
 	 * Reset all ATM transaction state.
@@ -267,6 +278,9 @@ public class GlobalPara
 	 */
 	public static void resetATMTransactionState() {
 		android.util.Log.d("GlobalPara", "resetATMTransactionState() called");
+
+		// POS-17 (6.2.24): the "register may not have this result" notice belongs to one transaction
+		castech.emvtxn.pos.PosRegisterDelivery.clear();
 
 		// Reset amount selection
 		clearAmounts();

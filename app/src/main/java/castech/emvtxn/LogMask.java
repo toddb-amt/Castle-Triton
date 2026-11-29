@@ -75,6 +75,27 @@ public final class LogMask {
         return out.toString();
     }
 
+    /**
+     * {@link #std1} limited to fields 0..{@code lastField}: the rest is replaced by a count.
+     * Used for the Type 86 request so its F9 (the original's EMV data) is never logged.
+     */
+    public static String std1Fields(byte[] msg, int lastField) {
+        if (msg == null) return "[null]";
+        int fs = 0;
+        int cut = msg.length;
+        for (int i = 0; i < msg.length; i++) {
+            if (msg[i] == 0x1C && ++fs > lastField) { cut = i; break; }
+        }
+        if (cut == msg.length) return std1(msg);
+        int remaining = 1;
+        for (int i = cut + 1; i < msg.length; i++) if (msg[i] == 0x1C) remaining++;
+        byte[] head = java.util.Arrays.copyOf(msg, cut);
+        String r = std1(head);
+        // keep the full length in the header, not the truncated one
+        r = r.replaceFirst("^\\[" + cut + " bytes\\]", "[" + msg.length + " bytes]");
+        return r + "<FS>…(+" + remaining + " fields not logged)";
+    }
+
     private static String std1Field(String f) {
         if (f.isEmpty()) return "";
         // Framing bytes share a field with the payload (no FS around STX / the

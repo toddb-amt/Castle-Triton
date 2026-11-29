@@ -32,6 +32,10 @@ public final class PosEnvelopeCodec {
             if (env.hasError()) {
                 root.put(PosEnvelope.F_ERROR, env.getError());
             }
+            if (env.isRedelivery()) {
+                root.put(PosEnvelope.F_REDELIVERY, true);
+                root.put(PosEnvelope.F_ORIGINAL_TIMESTAMP, env.getOriginalTimestamp());
+            }
         } catch (JSONException e) {
             throw new IllegalStateException("envelope encode failed", e);
         }

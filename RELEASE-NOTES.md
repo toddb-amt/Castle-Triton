@@ -48,6 +48,586 @@ Template:
 
 ---
 
+## 6.2.29 · 2026-11-29 · no periodic Type 89 health check (HC-01) · base 6.2.28 · versionCode 91
+
+### Highlights
+The terminal no longer sends a Type 89 health check every 6 minutes. The EFX mux has no handler
+for Type 89: it threw an exception on every one and closed the connection without a reply (about
+240 a day per terminal, about 8,700 exceptions in 9.7 hours on the OR1 mux on 2026-11-28). Nothing
+on the terminal used the result. Each one cost a fresh TLS connection, which matters on cellular
+data. Everything else is exactly 6.2.28.
+
+### What operators and customers will notice
+- Nothing on screen. Withdrawals, balance inquiries, reversals, key downloads, batch close and the
+  register path are unchanged.
+- On the mux: the `ClientTask:247` "StringIndexOutOfBoundsException ... length 0" errors from these
+  terminals stop once they run 6.2.29.
+
+### Fixes
+- **Host:** periodic Type 89 removed (HC-01). The mux answered none of them; the terminal only logged
+  the result. Real ATMs on the same mux send an H0 status message instead, and our Type 85 already
+  carries the status block in field 12. The background reversal retry schedule, which was started by
+  the same setting, still starts.
+
+### Verification
+- See the 6.2.29 hand-off folder BUILD-INFO.txt.
+
+### Upgrade notes
+- CasHUB plain-install push, no new CasHUB parameter. The 6.2.28 notes (reversal records check
+  before the push) apply if a terminal moves straight from 6.2.27 or older.
+
+---
+
+## 6.2.28 · 2026-11-25 · reversal safety (REV-03 to REV-08) and Network Configuration · base 6.2.27 · versionCode 90
+
+### Highlights
+**Reversal fix (read this first).** From 11/22 to 11/24 one field terminal re-sent a single reversal
+every 15 minutes for 51 hours, and 15 other customers' withdrawals were reversed. Two things combined:
+
+- The EFX switch acknowledges a reversal by echoing it with a blank response code. The app only
+  accepted "00", so it read every acknowledgement as a failure and kept re-sending.
+- The switch does not match a reversal to the original by the reference the terminal sends. It applies
+  each one to the terminal's newest withdrawal, so every late re-send reversed whoever had just used it.
+
+6.2.28 reads the acknowledgement correctly. It never sends a reversal once a newer transaction or a
+batch close has gone out, and it stops retrying on its own after 3 rounds. Staff now see a large
+banner in the middle of the screen while a transaction is being cancelled.
+
+Also in this release: the Network Configuration screen (Ethernet status, one card for Wi-Fi and
+Ethernet, buttons to the Android network settings).
+
+### What operators and customers will notice
+- **A centre banner during a cancellation, after a customer's transaction:**
+  - Amber, "CANCELLING TRANSACTION / Please wait".
+  - Then red, "TRANSACTION CANCELLED / This transaction did not go through / The customer was not
+    charged."
+  - Or red, "CANCELLATION NOT COMPLETED / CALL SUPPORT / The customer may have been charged."
+  - Every banner shows the original amount and time. The red ones beep and stay until OK is pressed.
+  - The banner also shows for Admin Retry or Process Reversals and for a register-initiated reversal.
+  - Background retries and the start-up check stay silent.
+- **New wording,** with no "TFI" and no phone number on screen:
+  - The top banner says "A previous transaction could not be cancelled. CALL SUPPORT."
+  - Or, at the safety stop, "OUT OF SERVICE. CALL SUPPORT."
+  - The customer wait message is "Please wait. Processing a previous transaction."
+- **Admin reversal list:** a record that can no longer be sent shows "Not sent: newer transaction" in
+  red. Its Retry button is disabled; a Super Admin resolves it as before.
+- **Safety stop:** two undelivered reversals (failed or not sent) still put the terminal out of service
+  until resolved. One alone does not.
+- **Register (POS):** a reversal request for a transaction that is no longer the last one sent is
+  answered with `invalid_request`, "Reversal not sent: a newer transaction has completed".
+- **Network Configuration:**
+  - Ethernet icon in the status bar.
+  - One Network Configuration card with live IP, DNS and MAC.
+  - Buttons open the Android Wi-Fi and Ethernet settings.
+
+### Fixes
+**Host / reversal**
+- **Acknowledgement misread.** Every reversal acknowledgement from the EFX switch was treated as a
+  failure and the reversal was re-sent. A reply with the reversal echoed and a blank or "00" code is now
+  accepted; any other code is a rejection. REV-08.
+- **Late reversals.** A reversal could be sent after newer transactions and land on another customer's
+  withdrawal. Now a reversal goes out only while its own transaction is the last one sent to the host
+  (remembered across restarts). Older records become "not sent" the moment a newer transaction or a
+  batch close goes out. If nothing is remembered yet (first start after the update), old records are
+  not sent. REV-04.
+- **No retry limit.** Retrying had no limit. The 15-minute tick, network recovery and start-up now get
+  3 rounds in total per reversal, then stop; Admin Retry still works. A clear rejection from the host is
+  not retried on its own. REV-05.
+- **Safety stop.** It now counts failed and not-sent reversals together, so the new rule cannot
+  silently switch it off. REV-06.
+- **A reversal could break a withdrawal in flight.** The withdrawal's connection was opened before
+  the reversal lock was taken, so a reversal sent at the same instant on the shared connection could
+  break the withdrawal after it was marked sent. The terminal would then reverse a withdrawal the switch
+  never received, and the switch applies that to the previous customer. Connect, mark and send now
+  happen under one lock. REV-04.
+- **Crash during a transaction.** A crash between sending a withdrawal and its reply left a record that
+  was never handled. At start-up it is now sent as a timeout reversal if it was the last transaction
+  sent, otherwise marked not sent. REV-04.
+
+**Admin / Other**
+- The Network Configuration card (see above).
+
+### Security / PCI
+- The reversal request log no longer includes the EMV field (F9). The reply's fields (no card data)
+  are logged at INFO so the next problem is visible. REV-07.
+
+### Known issues and deferred
+- **The "+1" case.** A withdrawal lost on the way to the host is still reversed by the terminal, which
+  cannot tell "never arrived" from "reply lost". The processor's MUX then applies that reversal to the
+  previous withdrawal. Only the MUX can refuse it; a guard there is being designed with the MUX team.
+- **Matching reference.** Putting the host's own reference in the reversal, so the switch can match it
+  exactly, waits for EFX (6.2.29 candidate).
+- **Paper-out wording.** The paper-out notices still contain dashes (outside this release's reversal
+  wording scope).
+
+### Verification
+- **Unit tests (new):**
+  - `ReversalReplyAcceptanceTest` 10, including the exact 29-byte switch reply from the 11/25 bench test.
+  - `ReversalSendGuardTest` 9.
+  - `AtmTransactionManagerReversalGuardTest` 8, including an incident replay: a reversal for seq 70
+    after seq 71 went out writes nothing.
+  - `ReversalStaleRecordTest` 3, `ReversalRetryPolicyTest` 13, `ReversalBannerPolicyTest` 7.
+  - Plus `ReversalGatePolicyTest` and `ReversalProgressTest` additions.
+- **Full suite:** passes apart from the 3 failures already on main (`EmvTagEnhancerTest` ×2,
+  `testProcessorConfigDns`).
+- **Bench, 11/25, before the fix:** a forced reversal on the live EFX bench confirmed the switch's
+  blank-code acknowledgement and that the processor applied it once.
+- **Bench, 11/25, the 6.2.28 build:** a forced reversal of an approved $10 withdrawal, live on EFX.
+  - The banner went amber, then "TRANSACTION CANCELLED".
+  - One Type 86 was sent. The reply `F2="86" F3="0004" F4=""` named our sequence and was accepted at
+    the first attempt; the record cleared.
+  - The processor shows exactly one reversal.
+  - The request log no longer contains the EMV field.
+
+### Upgrade notes
+- Plain-install CasHUB push, as usual. No new CasHUB parameter.
+- **Reversals stored before the update. Check the fleet before the push.**
+  - On first start, 6.2.28 has no record of the last transaction sent, so every reversal already
+    stored becomes "Not sent: newer transaction" and is never sent.
+  - One such record keeps the terminal in service, with the top banner.
+  - **Two or more records put the terminal OUT OF SERVICE at first start**, until a Super Admin
+    resolves them after checking with the processor. This also covers one failed record plus one
+    still waiting.
+  - Before pushing, list the terminals that hold reversal records (Admin, or the MyView reversal
+    alert) and resolve or plan for them, so no merchant is surprised by an outage.
+
+---
+
+## 6.2.27 · 2026-11-10 · automatic batch close at a set time (BATCH-01) · base 6.2.26 · versionCode 89
+
+### Highlights
+Vendors asked to have the terminal close its batch on its own at a time they choose. 6.2.27 adds the
+CasHUB parameter `auto_batch_time` (`HH:mm` in the terminal's local time, or `off`). Once a day at that
+time, when the terminal is free, it sends Host Totals with reset to the processor, closes its own batch
+and always prints an AUTO BATCH CLOSE REPORT. Terminals without the parameter behave exactly as 6.2.26.
+
+### What operators and customers will notice
+- With `auto_batch_time` set, a slip headed "AUTO BATCH CLOSE REPORT" prints at the set time, ending
+  "BATCH CLOSED (AUTOMATIC)". It prints even when `receipt_printing` is off.
+- If the processor cannot be reached after 3 tries 5 minutes apart, the batch is still closed on the
+  terminal and the slip says "HOST TOTALS NOT RESET": run Host Totals to check the processor side.
+- An empty batch (no approved or declined transaction) is skipped: no slip, nothing sent.
+- A customer who arrives during the close (a few seconds) sees "Terminal starting up, please wait";
+  a register sale in that moment gets `host_unreachable` and can retry.
+- Detail Report now asks "Current batch" or "Last closed batch", and a closed batch shows whether it
+  was auto-closed and the processor totals at close.
+- The Admin fee card shows the auto-close setting and the last result (for example
+  "11/10 20:40 closed batch 001, printed").
+
+### Fixes and features
+- **Admin / Host:** new `auto_batch_time` parameter and automatic close. Once per scheduled day; a close
+  missed because the terminal was busy or off happens at the next free moment and counts for that day;
+  several missed days close once. The first time a time is set it never closes straight away: it waits
+  for the next scheduled time. It never fires while the terminal's time zone is GMT/UTC. BATCH-01.
+- **Host:** during the close no transaction, reversal or key download uses the processor connection.
+- **Other:** the manual Close Batch slip is unchanged (now built by the same slip code, checked
+  byte-for-byte by a test).
+
+### Known issues and deferred
+- A register `settlement` with reset still does not close the terminal's own batch (BATCH-02).
+- The portal does not receive a batch-close summary; a nightly cut in MyView is portal work.
+- Review minors deferred: a second Host Totals if the host service is rebuilt mid-close; manual Close
+  Batch and register settlement do not check the auto-close claim; concurrent slip printing.
+
+### Verification
+- Unit: `AutoBatchTimeTest` 7, `KmsConfigStoreAutoBatchTest` 5, `AutoBatchPolicyTest` 16,
+  `BatchCloseTest` 5, `BatchCloseSlipTest` 5, `AutoBatchResultTest` 6, `KeyDownloadYieldTest` 3,
+  `DetailReportTest` +5, `PosReadinessTest` +2. Suite: see the build info.
+- Bench S1F4 PRO (release-signed build of this code as versionCode 88, Wi-Fi, EFX), 2026-11-10: batches
+  database upgraded 3 to 4 with existing data; `auto_batch_time=20:40` set through the provisioning app,
+  applied 20:36:56, armed for that day; at 20:40:46 Host Totals with reset answered on the first try,
+  batch 1 closed and batch 2 opened, slip printed 20:40:50; slip, Detail Report and Admin card checked
+  by the owner.
+- Not exercised on a terminal: the processor-unreachable path, an empty-batch skip, a close held off by
+  a customer or register sale, a missed day.
+
+### Upgrade notes
+- CasHUB plain-install push. The batches table upgrades in place on first start (no data lost).
+- New parameter `auto_batch_time`, handed off to the provisioning app (`CHANGES-6.2.26-6.2.27.md`).
+  Set it at terminal or merchant scope with the terminal's `time_zone`; the provisioning app refuses it
+  with a UTC zone. The install completes at the terminal's next reboot.
+
+---
+
+## 6.2.26 · 2026-11-04 · the working key is renewed before it runs out (KEY-01, KEY-02, KEY-03, HOST-05) · base 6.2.25 · versionCode 88
+
+### Highlights
+Terminals were refusing register sales with `key_not_loaded`, and walk-up customers were getting a 76
+(key sync) decline. The cause was the same in both: the terminal treats a working key as good for
+4 hours, and nothing renewed it in that time. 6.2.26 renews the key on its own while the terminal is
+idle, in the last 15 minutes before it runs out. A register sale that does find no key now starts the
+download itself and tells the register to retry in a few minutes. No parameter changes, no proxy change.
+
+### What operators and customers will notice
+- Fewer 76 declines and `key_not_loaded` refusals; a terminal left idle overnight has a good key in the
+  morning.
+- A customer who arrives while a key download is running sees "Terminal starting up, please wait" until it
+  finishes (usually seconds; a minute or two on a busy processor link) instead of being declined.
+- The register's `key_not_loaded` message now reads "...; key download started, retry in a few minutes".
+
+### Fixes
+- **Host:** the 4-hour working key was never renewed while the terminal was up, so after 4 hours the
+  next transaction needed a fresh key and a walk-up could decline with 76. An idle key watch (checked
+  every minute) now renews the key in its last 15 minutes, only when the terminal is on the idle or main
+  menu screen with no transaction, reversal or download running, and at most every 5 minutes after a
+  try. KEY-02.
+- **POS:** a register sale was refused with `key_not_loaded` once the 4-hour clock ran out, and nothing
+  fetched a new key, so a register-only terminal refused every sale until a walk-up or a restart. The
+  register now uses the same key test as a walk-up, and a refusal for the key starts a download. KEY-01.
+- **Host:** a transaction could be sent while a key download was using the processor connection.
+  Walk-up and register both wait for any key download (startup, key watch, 76 re-key), and the
+  reversal sender holds off until it finishes. KEY-03.
+- **Host:** the re-key after a 76 decline ran outside the key-download lock and could end the
+  customer's transaction screen early. It now goes through the normal locked download. HOST-05.
+
+### Known issues and deferred
+- A key download still changes the key on the processor side every time; the MUX key-exchange redesign
+  stays deferred.
+- No new log line or counter for renewals in MyView; the terminal's own log shows each one.
+
+### Verification
+- Unit: `PosReadinessTest` 8, `KeyRenewalPolicyTest` 9, `GlobalDefRestingPageTest` 2,
+  `PosTransactionExecutorTest` +2. Suite: see the build info.
+- Bench S1F4 PRO (release-signed build of this code as versionCode 87, Wi-Fi, EFX), 2026-11-03 11:14 to
+  2026-11-04 08:05: startup key download; tap balance inquiry approved with no 76; the key watch renewed
+  the key five times (14:59, 18:44, 22:29, 02:14, 05:59), each loaded on the first try in about 1.5 s;
+  after Castles' 03:36 daily reboot the app kept its still-valid key and skipped a download; no app crash.
+- Not exercised on a terminal: a register sale refused for the key (POS mode off on the bench), a
+  renewal on a busy processor link, a renewal held off while a customer is mid-transaction.
+
+### Upgrade notes
+- CasHUB plain-install push. No new parameter, so no provisioning hand-off. The install completes at
+  the terminal's next reboot.
+
+---
+
+## 6.2.25 · 2026-11-03 · results sent into a silently cut connection are sent again (POS-20) · base 6.2.24 · versionCode 87
+
+### Highlights
+The proxy's new connection logging showed how the store unit drops: its network cuts the connection
+silently every 2 minutes, with no close message to either side. A result the terminal sent into a
+connection that was already cut counted as delivered in 6.2.24, so it was not sent again and the clerk
+was not warned. 6.2.25 keeps every result for 60 s after it goes out and sends it again if the
+connection drops in that time. No parameter changes, no proxy change.
+
+Includes everything in 6.2.24 (POS-17, POS-18, POS-19, ADM-11), which was in the field for only a
+few minutes; 6.2.25 replaces it. Combined notes: RELEASE-NOTES-6.2.25.txt in the hand-off folder.
+
+### What operators and customers will notice
+- Nothing new on screen. The amber "The register may not have received this result" notice now also
+  appears when a result that had gone out is sent again more than 10 s after a drop.
+
+### Fixes
+- **POS:** a result sent just before a silent cut was lost. Every final sale and balance-inquiry result
+  is now watched for 60 s (kept in a file, so an app restart counts as a drop); a drop in that window
+  sends it again after the reconnect, the same way as a result that could not be sent (6.2.24). The
+  proxy ignores a duplicate for a finished transaction and records a late one. POS-20.
+
+### Known issues and deferred
+- The store unit's 2-minute cuts are still being investigated on site (placement and Wi-Fi network).
+- Drop counts are not in the journal or the MyView push yet.
+
+### Verification
+- Unit: `PosResultOutboxTest` 21 (10 new), `PosRegisterDeliveryTest` 14 (3 new),
+  `PosTransactionExecutorDeliveryTest` 11 (2 new). Suite: see the build info.
+- Proxy side: the proxy team confirmed against live prod-34 that a duplicate response for a finalized
+  flow is a no-op and a late one is recorded with no time limit.
+- Not exercised on a terminal.
+
+### Upgrade notes
+- CasHUB plain-install push. No new parameter, so no provisioning hand-off.
+
+---
+
+## 6.2.24 — 2026-11-02 · register results survive a dropped connection (POS-17, POS-18, POS-19, ADM-11) · base 6.2.23 · versionCode 86
+
+### Highlights
+On 2026-11-02 a register sale was approved while the terminal's connection to the POS proxy dropped
+and came back. The approval reached the proxy a few seconds after it had already told the register
+"terminal disconnected", so the clerk saw an error and the customer was charged. 6.2.24 is the
+terminal half of the fix; the proxy release that waits 15 s across a reconnect is the other half and
+must be live first. No parameter changes.
+
+### What operators and customers will notice
+- When the register may not have received a result, the approval or decline screen shows an amber
+  notice: "The register may not have received this result. This sale is APPROVED (Ref # ...). Do not
+  run it again. Record it on the register as approved." (or "NOT approved. The card was not charged.")
+  The screen then stays 60 s. It shows when the result could not be sent, or was sent more than 10 s
+  after a drop. Walk-up transactions never show it.
+- Admin > POS: a second line, "Drops: N today, M since start · last MM/dd HH:mm:ss after S s (reason)".
+  Counts restart with the app.
+- Admin > Network: "Wi-Fi signal: -70 dBm (fair) · 5 GHz · channel 36" under "In use: WiFi".
+
+### Fixes
+- **POS:** a result produced while the proxy link was down was sent once, failed, and was lost; the
+  register timed out. It is now kept (in a file, so an app restart does not lose it) and sent again
+  after each reconnect, same `flow_id`, marked `"redelivery": true` with `original_timestamp`; at
+  most 3 sends within 10 minutes. POS-19.
+- **POS:** nothing on the terminal showed that its proxy link kept dropping (the incident unit dropped
+  about 1000 times a day). The terminal now counts drops and records the close code; deliberate
+  closes tell the proxy why (code 1000 with a reason). POS-18.
+- **POS:** the clerk could not tell that the register had the wrong answer. POS-17 (notice above).
+- **Admin:** no Wi-Fi signal or band on the Network card. ADM-11.
+
+### Known issues and deferred
+- Depends on the proxy release with reconnect grace (built and replayed by the proxy team
+  2026-11-02, deploy in the owner's next off-hours window). Before it, the proxy discards a late
+  reply and the 10 s rule under-warns: install 6.2.24 after the proxy release.
+- The proxy does not acknowledge responses, so a redelivered result is sent once per reconnect
+  rather than until confirmed. A response ack is a candidate for a later proxy release; the terminal
+  already clears its outbox on an `event_ack` for the flow.
+- Drop counts are not in the journal or the MyView push yet (needs a journal schema change).
+- The field unit whose Wi-Fi link drops on 60 s multiples is still being investigated on site.
+
+### Verification
+- Unit: `PosLinkStatsTest` 8, `PosRegisterDeliveryTest` 11, `PosResultOutboxTest` 11,
+  `PosTransactionExecutorDeliveryTest` 9, `WifiDetailsTest` 4. Suite: see the build info.
+- Proxy side: the proxy team replayed the incident against their built image with this release's
+  redelivery envelope (12/12 checks; a response on the next connection inside the grace returned 200
+  approved to the POS caller).
+- Bench (2026-11-02): the release-signed APK installed over 6.2.23 as an update (journal, keys,
+  settings kept); the app starts and shows Ver.6.2.24, no crash. The bench unit has POS mode off and
+  runs on LTE, so none of the new screens or the outbox were exercised there.
+- Not exercised yet: the notice on screen, the Admin POS and Wi-Fi lines, and the outbox across a
+  real drop and an app restart.
+
+### Upgrade notes
+- CasHUB plain-install push, after the proxy release is deployed. No new parameter, so no
+  provisioning hand-off.
+
+---
+
+## 6.2.23 — 2026-10-30 · the amount screen starts empty for every customer (AMT-05) · base 6.2.22 · versionCode 85
+
+### Highlights
+Since 6.2.20, after a transaction reached the receipt screen (approved or declined), the next customer
+found the previous customer's amount already typed on the Enter Amount screen. They could press
+Continue on it without typing. 6.2.23 clears the amount every time the screen opens. No parameter
+changes.
+
+### What operators and customers will notice
+- Enter Amount always opens at $0.00, after Done, after New Transaction and after a cancel.
+
+### Fixes
+- **Transaction:** last customer's amount shown on the next Enter Amount screen. The screen's reset
+  ran while the screen was detached by the page swiper, so it was skipped, and the screen rebuilt
+  itself from the stored amount. The typed amount and its preset flag now live in
+  `AmountEntrySession`, which `MainActivity.navigateToPage` starts fresh on every showing; a rebuilt
+  screen also starts empty. Exposure: 6.2.20 to 6.2.22 (AMT-04 made the stored amount visible).
+  AMT-05.
+
+### Verification
+- Unit: `AmountEntrySessionTest` 6 (a showing clears the amount and the preset flag; typing after a
+  preset starts from the cents). Suite 643 run, 640 pass; the 3 failures are the pre-existing ones
+  (EmvTagEnhancerTest x2, HyosungProtocolTest testProcessorConfigDns).
+- Bench 2026-10-30 (debug 6.2.23): bug first reproduced on 6.2.22 ($10.00 left after a declined tap,
+  Done). On 6.2.23, with the debug receipt preview: typed $12.34, receipt, Done, Withdrawal: $0.00;
+  preset $20, receipt, New Transaction: $0.00. Not exercised: a real card transaction on 6.2.23.
+
+### Upgrade notes
+- CasHUB plain-install push. No configuration change; no new parameter, so no provisioning hand-off.
+
+---
+
+## 6.2.22 — 2026-10-29 · tips round to the nickel or the dollar so the Tender Amount has no pennies (TIP-03) · base 6.2.21 · versionCode 84
+
+### Highlights
+Pennies are no longer made. On the approval screen the clerk keys the Tender Amount into the POS, and
+the tender is the withdrawal (whole tens) minus the tip, so a 15% tip of $8.03 gave a $61.97 tender. A
+new CasHUB parameter, `tip_rounding`, rounds every tip to the nickel or the dollar, so the tender never
+has pennies. Absent or `none` keeps the old behaviour.
+
+### What operators and customers will notice
+- With `tip_rounding = nickel` the tip buttons show tips rounded half-up to 5¢ (15% of $53.50 = $8.05);
+  with `dollar` to whole dollars ($8.00). A tip that would round to nothing becomes 5¢ or $1.
+- The custom-tip box says "rounds to nearest 5¢" (or $1). A typed tip the rounding changed is shown
+  before the customer goes on: "Your tip of $3.03 rounds to $3.05 (nearest 5¢). Continue?"
+- A dollar tip preset the rounding moves shows the amount charged on its button (`$2.50` reads `$3`
+  under dollar rounding).
+- The sale is used as typed. If staff key $53.47, the tender is still on a nickel and Change Due keeps
+  the odd pennies (partner confirmed 2026-10-29: staff are expected to key sales in nickels).
+- Admin fee card: `Tips: on (10%, 15%, 20%; nearest 5¢)`.
+
+Worked example (partner's): sale $53.50, 15% tip, $70 withdrawal.
+
+| `tip_rounding` | Tip | Change Due | Tender |
+|---|---|---|---|
+| `none` | $8.03 | $8.47 | $61.97 |
+| `nickel` | $8.05 | $8.45 | $61.95 |
+| `dollar` | $8.00 | $8.50 | $62.00 |
+
+### Fixes
+**Transaction** · Tender Amount could carry pennies the customer cannot be paid; tips now round by
+`tip_rounding` (TIP-03).
+
+### Known issues and deferred
+- Withdrawal rounding is unchanged: a typed amount rounds up to the configured minimum (AMT-01, since
+  6.2.8), so set `min_amount` in whole $10s ($10 gives $10 steps, $20 gives $20 steps). A field report
+  on 2026-10-28 ($37 / $54 / $32 dispensed as typed) cleared after the terminal rebooted onto the
+  current version; no code change.
+- TAP-04 (remaining Castles sample values in the contactless configuration) and TAP-06 (reader-error
+  retry on the card screen) are still open.
+
+### Verification
+- Unit suite (`testMkskDebugUnitTest`): 637 tests, 634 pass; the 3 failures (EmvTagEnhancerTest x2,
+  HyosungProtocolTest.testProcessorConfigDns) are pre-existing. New: `TipRoundingTest` 7,
+  `TipQuoteRoundingTest` 10, `KmsConfigStoreTipRoundingTest` 4.
+- Bench S1F4 PRO, 2026-10-29, debug build of this tree, EFX: `tip_rounding = nickel` delivered by the
+  provisioning app's CasHUB sync (log `tipRounding=nickel`); tapped $1.11 sale, 10% tip shown and
+  charged as $0.10 (unrounded would be $0.11), withdrawal $10.00, fee $1.00, kernel "go online", EFX
+  approved 00, journaled and pushed.
+- Not exercised on the bench: the custom-tip rounding dialog, `dollar` mode, a register (POS) sale with
+  a tip, the release-signed APK itself.
+
+### Upgrade notes
+CasHUB plain-install push. Nothing needs to be set: `tip_rounding` is optional and absent means `none`.
+To turn it on, set it in the provisioning app (catalogue entry from the hand-off
+`reference/terminal-app/CHANGES-6.2.21-6.2.22.md`) on the terminal or merchant and Sync. Clearing the
+value does not switch a terminal back: push `none`. Terminals on 6.2.21 or older ignore the key.
+
+---
+
+## 6.2.21 — 2026-10-27 · a tap the card settled offline printed an APPROVED slip the processor never saw (TAP-03) · every contactless brand forced online in the kernel configuration · reader errors in plain words (TAP-05) · `receipt_printing` CasHUB parameter (RCPT-04) · base 6.2.20 · versionCode 83
+
+Field report 2026-10-27: "when tap is declined the receipt says approved." A contactless kernel can
+end a tap three ways: the card approves it offline, the card declines it offline, or go online. The
+app only contacted the processor for "go online"; the other two fell through, and the receipt counted
+any EMV approval as success. So a small tap that the card settled offline (under the brand's floor
+limit in the Castles sample configuration we shipped: Visa $27, Discover $150, Amex $20, JCB $27,
+UnionPay $20) printed STATUS: APPROVED with no auth code and no reference number, the merchant handed
+out the cash, and the cardholder was never charged. The journal filed the row as CANCELLED because
+there was no host code, so it never reached the Reprint picker or MyView. Inserted chip cards were
+never affected (the contact floor limit is forced to zero in ATM mode); Mastercard and US Common
+Debit taps were not either (their contactless floors were already zero, Mastercard since 6.2.17).
+Exposed since 6.2.12, when taps first reached the host.
+
+### Highlights
+
+Three independent fixes so that no single one has to hold: the kernel configuration now asks every
+brand for an online cryptogram with a zero floor limit; a tap the kernel does not send online ends at
+the terminal as a DECLINE with a reason, never as an approval; and "approved" on the slip, the screen
+and the journal row now means one thing only, that the host said so. New optional parameter
+`receipt_printing` turns the automatic slip off for merchants who do not want paper receipts.
+
+### What operators and customers will notice
+
+- A tap the card tries to settle offline ends with **"Tap not sent to bank - please insert card"**
+  on the screen and on the slip (STATUS: DECLINED, code `CL_OFFLINE`); a card that declines the tap
+  itself shows "Card declined the tap - please insert card" (`CL_DECLINED`). The inserted chip always
+  goes online. With the configuration change this should no longer happen on US cards; if it does,
+  the card refused the online request and the customer should insert it.
+- Taps of $30 and over on Visa, $40 on Amex and $300 on Discover no longer get the "no card"
+  `A00000E8` refusal: the contactless transaction limits are raised to the value the Mastercard group
+  already had (999999.99), so the withdrawal limits in CasHUB are the only limits.
+- Transaction History and MyView show these taps as DECLINED rows with the card's last four, where
+  they used to be invisible CANCELLED rows. **To tell whether a field terminal was hit before this
+  release:** Admin ▸ Transaction History ▸ CANCELLED rows that carry a card last four and an amount
+  (a real cancel never has a card).
+- A tap the reader could not complete now says why in plain words on the screen and the slip, with
+  the kernel code kept in the journal and MyView: "More than one card detected - present one card"
+  (a wallet with two tap cards, seen on the bench 2026-10-27), "No card read - try again or insert
+  card", "Card not read - try again or insert card", "Amount over the tap limit - please insert card",
+  "See your phone, then tap again". Before this the slip read "Contactless read error - 0xA00000F3",
+  which stores took for a bank decline. The transaction still ends; a retry on the card screen is
+  TAP-06, planned for 6.2.22.
+- `receipt_printing=false`: nothing prints after a transaction and the Print Receipt button is
+  hidden; the receipt screen is the record (30 s, 60 s with a tender). Reprint Receipt (ellipsis and
+  Admin), the Detail Report and Host Totals still print on request. The out-of-paper banner and the
+  paper status sent to the host are unchanged on purpose (owner, 2026-10-27: merchants still need
+  paper for the reports). Admin card shows `Receipt: on/off` next to Tips and Swipe.
+
+### Fixes
+
+**Transaction**
+- A contactless tap that the kernel settled offline (approved or declined) was never sent to the
+  processor and still printed STATUS: APPROVED; the journal row was CANCELLED. Now decided before the
+  PIN prompt: only the kernel's "online" verdict reaches the host, anything else is a terminal decline
+  with a reason, journaled as DECLINED and pushed. `TapOutcome` (pure Java), `MainActivity`
+  contactless path. `TAP-03`
+- The receipt's success test accepted the EMV result code (0x0002, and 0x0004 "go online" commented
+  as "approved, alternative code") as an approval. The slip, the screen and the tender summary now use
+  the journal's rule: approved means the host answered approved. `Fragment_page_receipt`,
+  `JournalOutcome.approved()`. `TAP-03`
+
+- A contactless reader error (`performTransactionEx` or `analyzeTransactionEx` failing) printed the
+  kernel's hex code as the reason. `TapReadError` (pure Java) maps the CtEMVCL return codes to
+  customer wording; the code stays in `atmResponseCode` for the journal, the history card, the
+  reprint and the MyView push. `TAP-05`
+
+**Contactless kernel configuration** (`app/src/main/assets/emvcl_config.xml`, certification-sensitive,
+tell EFX and Castles) · every transaction-type group of each brand, Mastercard already correct:
+
+| Brand (kernel) | Online cryptogram required (TTQ byte 2 bit 8) | Reader floor limit | Contactless transaction limit |
+|---|---|---|---|
+| Visa, A00000037900 (K03) | was clear, now set | DF02 $27.00 and program floors $10.01 to $30.01, 9F1B $20.04 → 0 | DF00 $30.00 → 999999.99 |
+| US Common Debit (K03) | was clear, now set | DF02 already 0; 9F1B $10.00 → 0 | already 999999.99 |
+| JCB (K05) | was clear, now set | DF02 $27.00, program floors, 9F1B $20.04 → 0 | DF00 $30.00 → 999999.99 |
+| Discover, Discover US Debit (K06) | was clear, now set | DFAF35 $150.00 → 0 | DFAF34 $300.00 → 999999.99 |
+| UnionPay (K07) | was clear, now set | DF02 $20.00, 9F1B $50.00 → 0 | DF00 $30.00 → 999999.99 |
+| Amex (K04) | no TTQ | DF52 $20.00 → 0 | DF50 $40.00 → 999999.99 |
+| Mastercard (K02) | no TTQ; terminal type 14 online-only, TAC-Online floor bit | DF8123 already 0 | already 999999.99 |
+
+Pinned by `ContactlessConfigOnlineOnlyTest`, which parses the shipped file and fails if any brand's
+floor is not zero, its online-cryptogram bit is clear or its limit is below $5,000. The Interac and
+MyDebit groups (kernel 00, not accepted by US networks) are left as Castles shipped them.
+
+**Admin**
+- New CasHUB key `receipt_printing` (default on), applied like `swipe_enabled`: `GlobalPara`,
+  `AtmSettingsManager`, `KmsConfigStore` backup and restore, `CasHubParams`, Admin card. `RCPT-04`
+
+### Security / PCI
+
+- An ATM never approves without the processor. Before this release a tap could put cash in a
+  customer's hand on the card's own say-so, with no authorisation and no charge: a loss for the
+  merchant on every such tap, and an opening for anyone with a card that approves offline. Closed
+  three ways (configuration, terminal guard, host-only approval rule).
+- The kernel configuration is part of the certified EMV setup. The changes are limited to the online
+  decision and the contactless limits; nothing else in the file moved. See TAP-04 for the sample
+  values that remain.
+
+### Known issues and deferred
+
+- `TAP-04`: other Castles sample values still in the contactless configuration, not changed here to
+  keep the certified change to what the bug needed: Amex group country 0620 and currency 0978 (EUR),
+  UnionPay 0156/0156, Visa terminal type 9F35 = 00, US Common Debit TTQ without online PIN support.
+  Raise with EFX and Castles together with the TAP-03 change.
+- `TAP-06`: a reader error (two cards, no card, phone wallet) still ends the transaction; the customer
+  re-enters the amount. A bounded retry on the card screen, steering to insert after the second
+  failure, follows the swipe retry pattern and needs its own bench pass with a wallet, a phone and a
+  bare card. Planned for 6.2.22.
+- BATCH-01 automatic batch close, HOST-16/17 host re-init after a CasHUB host change, Super PIN
+  always-on decision: unchanged.
+
+### Verification
+
+- Unit: 616 tests, 613 pass, 3 pre-existing failures (`EmvTagEnhancerTest` ×2,
+  `HyosungProtocolTest.testProcessorConfigDns`). New: `TapOutcomeTest` (7), `TapReadErrorTest` (8),
+  `ContactlessConfigOnlineOnlyTest` (4, fails on the 6.2.20 file), `KmsConfigStoreReceiptPrintingTest`
+  (5), `JournalOutcomeTest` +1.
+- Bench (S1F4 PRO, MKSK debug build of this tree over 6.2.20, EFX, 2026-10-27): the new kernel
+  configuration loaded at app start; a tapped balance inquiry and a tapped $10 withdrawal (owner's
+  card) both came back from the kernel as "go online", reached EFX and were approved, journaled and
+  shown on the receipt screen; with `receipt_printing` off (debug hook) the approved withdrawal showed
+  the receipt screen with no Print button and printed nothing, then Reprint Receipt printed a duplicate;
+  with it back on the Print button returned. A wallet with two tap cards ended the tap at the reader
+  with code A00000F3, journaled as DECLINED (this build adds the wording). Staged approved and declined
+  screens (adb preview) confirmed the host-only rule: approved shows auth and reference, declined shows
+  the reason box. Not exercised: an offline-approving card (none on the bench; the configuration and the
+  guard are unit-tested), Mastercard tap on this build, the release-signed APK itself on a terminal.
+- Driving the bench over adb: do not send the Back key; it finishes the kiosk activity and the terminal's
+  renderer deadlocked twice (ANR, bugreport kept), which needed a reboot. Not a customer path.
+
+### Upgrade notes
+
+CasHUB plain-install push. The kernel configuration is loaded when the app starts, which the install
+does. No database change. One new optional CasHUB parameter:
+
+| Key | Default | Effect |
+|---|---|---|
+| `receipt_printing` | `true` | `true`/`false`/`1`/`0`. Off: no slip is printed after a transaction and the Print Receipt button is hidden; the screen is the record. Reprint Receipt, the Detail Report and Host Totals still print. Out-of-paper detection unchanged. Shown as `Receipt: on/off` on the Admin card. |
+
+---
+
 ## 6.2.20 — 2026-10-22 · Tender Amount and Change Due on the approval screen for unintegrated stores (TNDR-01) · amount typed from the cents, presets as shortcuts (AMT-04) · suggested tips set from CasHUB (TIP-02) · a decline always prints its reason (RCPT-03, HOST-15) · IMEI on the Admin Network card (ADM-10) · base 6.2.19 · versionCode 82
 
 Partner feedback after the Jushi go-live call (2026-10-21). A store that is not integrated with its

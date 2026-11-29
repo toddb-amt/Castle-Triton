@@ -39,6 +39,13 @@ public interface PosTerminalGateway {
      */
     int getPendingReversalCount();
 
+    /**
+     * Start a working-key download if none is loaded and none is running (KEY-01).
+     * Called when a request is refused for the key, so the register's retry can work.
+     * Never blocks.
+     */
+    default void requestKeyDownload() {}
+
     // ---- Transaction commands -------------------------------------------------
 
     /**

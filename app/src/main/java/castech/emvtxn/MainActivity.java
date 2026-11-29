@@ -252,6 +252,12 @@ public class MainActivity extends AppCompatActivity {
 
         mViewPager = (ViewPager) findViewById(R.id.container);
         mViewPager.setAdapter(mSectionsPagerAdapter);
+        mViewPager.addOnPageChangeListener(new ViewPager.SimpleOnPageChangeListener() {
+            @Override
+            public void onPageSelected(int position) {
+                GlobalPara.terminalAtRestingPage = GlobalDef.isRestingPage(position);  // KEY-02
+            }
+        });
         mViewPager.setOnTouchListener(new View.OnTouchListener() {
             @Override
             public boolean onTouch(View v, MotionEvent event) {
@@ -284,6 +290,8 @@ public class MainActivity extends AppCompatActivity {
 
             getApplicationContext().registerReceiver(GlobalPara.scrnBrdcstRecver, GlobalPara.scrnIntentFilter);
             DebugReceiptPreview.register(this);   // debug builds only: staged approval screen for layout checks
+            DebugReversalBannerPreview.register(this);   // debug builds only: REV-03 reversal banner mock
+            DebugForceReversal.register(this);   // debug builds only: reverse the next approval (bench test)
             // ADM-10: warm the IMEI once, off the UI thread, so the Admin Network card has it at once
             new Thread(() -> TerminalImei.read(getApplicationContext()), "imei-read").start();
 
@@ -395,9 +403,11 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         DebugReceiptPreview.unregister(this);
+        DebugReversalBannerPreview.unregister(this);
+        DebugForceReversal.unregister(this);
         if (posOrchestrator != null) {
             Log.d(TAG, "onDestroy: stopping POS orchestrator");
-            try { posOrchestrator.stop(); } catch (Exception e) {
+            try { posOrchestrator.stop("terminal app closing"); } catch (Exception e) {
                 Log.w(TAG, "Error stopping POS orchestrator: " + e.getMessage());
             }
             posOrchestrator = null;
@@ -490,6 +500,35 @@ public class MainActivity extends AppCompatActivity {
             reversalBannerText = null;
         }
         updateServiceBanner();
+    }
+
+    /** A red reversal banner is up and the operator has not pressed OK yet. UI thread only. */
+    private boolean reversalBannerAwaitingOk;
+
+    /**
+     * REV-03: shows the centre reversal banner. A red state (cancelled / not completed) stays until
+     * OK; an "in progress" never covers a red state that is still waiting for OK. Any thread.
+     */
+    private void showReversalBanner(castech.emvtxn.atm.host.ReversalBannerPolicy.Shown shown,
+                                    long amountCents, long createdMillis) {
+        runOnUiThread(() -> {
+            if (shown == castech.emvtxn.atm.host.ReversalBannerPolicy.Shown.HIDE) {
+                // Review C1: remove a progress overlay; a red state waits for its OK.
+                if (!reversalBannerAwaitingOk) ReversalBanner.hide();
+                return;
+            }
+            ReversalBanner.State state;
+            switch (shown) {
+                case REVERSED:      state = ReversalBanner.State.REVERSED; break;
+                case NOT_COMPLETED: state = ReversalBanner.State.NOT_COMPLETED; break;
+                default:            state = ReversalBanner.State.IN_PROGRESS; break;
+            }
+            if (state == ReversalBanner.State.IN_PROGRESS && reversalBannerAwaitingOk) return;
+            boolean red = state != ReversalBanner.State.IN_PROGRESS;
+            reversalBannerAwaitingOk = red;
+            ReversalBanner.show(this, state, amountCents, createdMillis,
+                    red ? () -> reversalBannerAwaitingOk = false : null);
+        });
     }
 
     /** Composes paper + reversal notices onto the one banner view. UI thread only. */
@@ -624,8 +663,9 @@ public class MainActivity extends AppCompatActivity {
     private int currentSignalRes = 0;
 
     /**
-     * Adaptive network indicator: shows the WiFi fan when connected over WiFi and
-     * the cell bars when connected over cellular (whichever transport is active),
+     * Adaptive network indicator: shows the Ethernet port when the cradle LAN is the
+     * active network, the WiFi fan when connected over WiFi and the cell bars when
+     * connected over cellular (whichever transport is active),
      * with its signal level. When nothing is connected it shows an empty glyph for
      * the transport the unit has (cellular if a SIM is present, else WiFi).
      */
@@ -634,20 +674,25 @@ public class MainActivity extends AppCompatActivity {
             ImageView img = findViewById(R.id.imgSignalStatus);
             if (img == null) return;
 
-            boolean wifi = false, cell = false;
+            boolean wifi = false, cell = false, ethernet = false;
             android.net.ConnectivityManager cm =
                     (android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
             if (cm != null) {
                 android.net.Network n = cm.getActiveNetwork();
                 android.net.NetworkCapabilities caps = (n != null) ? cm.getNetworkCapabilities(n) : null;
                 if (caps != null) {
+                    ethernet = caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET);
                     wifi = caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI);
                     cell = caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR);
                 }
             }
 
             int res, level;
-            if (wifi) {
+            if (ethernet) {
+                // NET-01: cradle LAN (S1F4B). One glyph, no bars; Android makes
+                // Ethernet the default network whenever it is up.
+                res = R.drawable.ic_ethernet; level = 0;
+            } else if (wifi) {
                 res = R.drawable.ic_wifi_level; level = wifiSignalLevel();
             } else if (cell) {
                 res = R.drawable.ic_cell_level; level = cellSignalLevel();
@@ -938,7 +983,7 @@ public class MainActivity extends AppCompatActivity {
                 if (posOrchestrator != null) {
                     Log.d(TAG, "Stopping POS orchestrator — host service is being rebuilt");
                     try {
-                        posOrchestrator.stop();
+                        posOrchestrator.stop("terminal host settings changed, reconnecting");
                     } catch (Exception e) {
                         Log.w(TAG, "POS orchestrator stop failed: " + e.getMessage());
                     }
@@ -1002,6 +1047,22 @@ public class MainActivity extends AppCompatActivity {
 
                 // Create and initialize service
                 atmHostService = new AtmHostService(this);
+                // BATCH-01: the automatic close prints its report (always, whatever receipt_printing says)
+                atmHostService.setSlipPrinter(text -> {
+                    if (Printer == null) return false;
+                    try {
+                        // printf reports nothing: check paper first and the printer's status after
+                        if (Printer.isOutOfPaper()) {
+                            Log.e(TAG, "Auto batch close report not printed: out of paper");
+                            return false;
+                        }
+                        Printer.printf(text);   // self-contained: initPage + drawText + printPage
+                        return Printer.getStatus() == 0;
+                    } catch (Exception e) {
+                        Log.e(TAG, "Auto batch close report print failed: " + e.getMessage());
+                        return false;
+                    }
+                });
                 if (atmHostService.initialize(config)) {
                     Log.d(TAG, "ATM Host Service initialized successfully");
                     atmHostServiceConfigSignature = currentHostConfigSignature();
@@ -1157,6 +1218,8 @@ public class MainActivity extends AppCompatActivity {
                     };
                     atmHostService.setEventListener(atmTransactionEventListener);
                     Log.d(TAG, "ATM Host Service event listener set");
+                    // REV-03 (6.2.28): centre banner for reversals, on its own channel.
+                    atmHostService.setReversalBannerSink(this::showReversalBanner);
                     // Banner reflects records left over from before this boot right away
                     // (the boot drain below refreshes it again when it finishes).
                     atmHostService.publishReversalBacklog();
@@ -1293,6 +1356,12 @@ public class MainActivity extends AppCompatActivity {
         posOrchestrator = new castech.emvtxn.pos.PosOrchestrator(
                 this, posConfig, atmHostService, uiBridge,
                 terminalSerial, appVersion, deviceModel);
+        // POS-17 (6.2.24): the approval screen's register notice follows the delivery record
+        castech.emvtxn.pos.PosRegisterDelivery.setListener(() -> {
+            SectionsPagerAdapter adapter = mSectionsPagerAdapter;
+            Fragment_page_receipt receipt = adapter == null ? null : adapter.getReceiptFragment();
+            if (receipt != null) receipt.refreshRegisterNotice();
+        });
         posOrchestrator.start();
         Log.d(TAG, "POS orchestrator started — state=" + posOrchestrator.getState());
     }
@@ -1388,7 +1457,7 @@ public class MainActivity extends AppCompatActivity {
         if (posOrchestrator != null) {
             Log.w(TAG, "Stopping POS orchestrator — POS settings changed via CasHUB");
             try {
-                posOrchestrator.stop();
+                posOrchestrator.stop("terminal POS settings changed, reconnecting");
             } catch (Exception e) {
                 Log.w(TAG, "POS orchestrator stop failed: " + e.getMessage());
             }
@@ -1513,6 +1582,9 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
 
+        // 6.2.28 settled item 9: orphaned pre-send records become timeout reversals or STALE.
+        atmHostService.sweepOrphanedPresend();
+
         int pendingCount = atmHostService.getPendingReversalCount();
         if (pendingCount == 0) {
             Log.d(TAG, "No pending reversals to process");
@@ -1522,7 +1594,10 @@ public class MainActivity extends AppCompatActivity {
         Log.d(TAG, "Found " + pendingCount + " pending reversal(s) from previous session");
 
         // Process on background thread
-        atmHostService.processPendingReversals(new AtmHostService.ReversalProcessingCallback() {
+        // BOOT counts as an automatic round (REV-05) and shows no banner.
+        atmHostService.processPendingReversals(
+                castech.emvtxn.atm.host.ReversalRetryPolicy.DrainTrigger.BOOT,
+                new AtmHostService.ReversalProcessingCallback() {
             @Override
             public void onProcessingReversal(castech.emvtxn.atm.host.ReversalPersistenceManager.PendingReversal reversal) {
                 Log.d(TAG, "Processing pending reversal: " + reversal.getTransactionId());
@@ -1726,36 +1801,66 @@ public class MainActivity extends AppCompatActivity {
                     android.widget.Toast.LENGTH_SHORT).show();
             return;
         }
+        // BATCH-01 (6.2.27): once a batch has been closed, ask which one (the morning clerk prints yesterday's)
         new Thread(() -> {
-            final int batch;
-            final long opened;
-            final java.util.List<castech.emvtxn.atm.report.ReportRow> rows;
+            castech.emvtxn.atm.TransactionLogManager.ClosedBatch last = null;
             try {
-                castech.emvtxn.atm.TransactionLogManager m =
-                        castech.emvtxn.atm.TransactionLogManager.getInstance(getApplicationContext());
-                batch = m.currentBatchId();
-                opened = m.currentBatchOpenedAt();
-                rows = castech.emvtxn.atm.report.ReportRows.fromLogs(m.getTransactionsForBatch(batch));
+                last = castech.emvtxn.atm.TransactionLogManager.getInstance(getApplicationContext()).lastClosedBatch();
             } catch (Throwable t) {
-                runOnUiThread(() -> new AlertDialog.Builder(MainActivity.this).setTitle("Detail Report")
-                        .setMessage("Transaction journal unavailable: " + t.getMessage())
-                        .setPositiveButton("OK", null).show());
+                Log.w(TAG, "last closed batch unavailable: " + t.getMessage());
+            }
+            final castech.emvtxn.atm.TransactionLogManager.ClosedBatch closed = last;
+            if (closed == null) {
+                detailReportFor(null);
                 return;
             }
-            final castech.emvtxn.atm.report.DetailReport.Summary s = castech.emvtxn.atm.report.DetailReport.summarize(rows);
-            final String text = castech.emvtxn.atm.report.DetailReport.render(
-                    new castech.emvtxn.atm.report.DetailReport.Header(batch, opened, System.currentTimeMillis(),
-                            GlobalPara.atmTerminalId), rows);
             runOnUiThread(() -> new AlertDialog.Builder(MainActivity.this)
-                .setTitle("Print Detail Report?")
-                .setMessage("Batch " + String.format(java.util.Locale.US, "%03d", batch) + " — " + s.withdrawals
-                        + " approved withdrawal(s), $" + castech.emvtxn.Money.dollars(s.amountCents + s.feeCents + s.tipCents)
-                        + " since " + new java.text.SimpleDateFormat("MM/dd HH:mm", java.util.Locale.US).format(new java.util.Date(opened)))
-                .setPositiveButton("Print", (d, w) -> printOrShowReport(text))
-                .setNeutralButton("View", (d, w) -> showReportDialog(text))
+                .setTitle("Detail Report")
+                .setItems(new String[] { "Current batch",
+                        "Last closed batch (" + String.format(java.util.Locale.US, "%03d", closed.id) + ")" },
+                        (d, which) -> new Thread(() -> detailReportFor(which == 1 ? closed : null), "DetailReport").start())
                 .setNegativeButton("Cancel", null)
                 .show());
         }, "DetailReport").start();
+    }
+
+    /** The open batch ({@code closed} null) or a closed one; runs off the main thread. */
+    private void detailReportFor(final castech.emvtxn.atm.TransactionLogManager.ClosedBatch closed) {
+        final int batch;
+        final long opened;
+        final java.util.List<castech.emvtxn.atm.report.ReportRow> rows;
+        try {
+            castech.emvtxn.atm.TransactionLogManager m =
+                    castech.emvtxn.atm.TransactionLogManager.getInstance(getApplicationContext());
+            batch = closed != null ? closed.id : m.currentBatchId();
+            opened = closed != null ? closed.openedAt : m.currentBatchOpenedAt();
+            rows = castech.emvtxn.atm.report.ReportRows.fromLogs(m.getTransactionsForBatch(batch));
+        } catch (Throwable t) {
+            runOnUiThread(() -> new AlertDialog.Builder(MainActivity.this).setTitle("Detail Report")
+                    .setMessage("Transaction journal unavailable: " + t.getMessage())
+                    .setPositiveButton("OK", null).show());
+            return;
+        }
+        final castech.emvtxn.atm.report.DetailReport.Summary s = castech.emvtxn.atm.report.DetailReport.summarize(rows);
+        final castech.emvtxn.atm.report.DetailReport.Header header = closed == null
+                ? new castech.emvtxn.atm.report.DetailReport.Header(batch, opened, System.currentTimeMillis(),
+                        GlobalPara.atmTerminalId)
+                : new castech.emvtxn.atm.report.DetailReport.Header(batch, opened, System.currentTimeMillis(),
+                        GlobalPara.atmTerminalId, closed.closedAt, closed.close);
+        final String text = castech.emvtxn.atm.report.DetailReport.render(header, rows);
+        final java.text.SimpleDateFormat when = new java.text.SimpleDateFormat("MM/dd HH:mm", java.util.Locale.US);
+        final String span = closed == null
+                ? " since " + when.format(new java.util.Date(opened))
+                : ", closed " + when.format(new java.util.Date(closed.closedAt));
+        runOnUiThread(() -> new AlertDialog.Builder(MainActivity.this)
+            .setTitle("Print Detail Report?")
+            .setMessage("Batch " + String.format(java.util.Locale.US, "%03d", batch) + " — " + s.withdrawals
+                    + " approved withdrawal(s), $" + castech.emvtxn.Money.dollars(s.amountCents + s.feeCents + s.tipCents)
+                    + span)
+            .setPositiveButton("Print", (d, w) -> printOrShowReport(text))
+            .setNeutralButton("View", (d, w) -> showReportDialog(text))
+            .setNegativeButton("Cancel", null)
+            .show());
     }
 
     /**
@@ -1920,49 +2025,10 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
 
-        StringBuilder r = new StringBuilder();
-        r.append("================================\n");
-        r.append(batchClosed ? "      BATCH CLOSE REPORT\n" : "         HOST TOTALS\n");
-        r.append("================================\n");
-        r.append("\n");
-
-        java.text.SimpleDateFormat sdf =
-                new java.text.SimpleDateFormat("MM/dd/yyyy HH:mm:ss", java.util.Locale.US);
-        r.append("Date: ").append(sdf.format(new java.util.Date())).append("\n");
-        // 6.2.11: terminal-owned batch number, so this paper matches the Detail Report
-        if (batchId > 0) r.append("Batch #: ").append(String.format(java.util.Locale.US, "%03d", batchId)).append("\n");
-        String terminalId = response.getTerminalId();
-        if (terminalId != null && !terminalId.isEmpty()) {
-            r.append("Terminal: ").append(terminalId).append("\n");
-        }
-        r.append("\n");
-
-        r.append("--------------------------------\n");
-        r.append("COUNTS\n");
-        r.append("--------------------------------\n");
-        r.append("Withdrawals: ").append(String.format("%6d", response.getWithdrawalCount())).append("\n");
-        r.append("Bal Inquiry: ").append(String.format("%6d", response.getBalanceInquiryCount())).append("\n");
-        r.append("Transfers:   ").append(String.format("%6d", response.getTransferCount())).append("\n");
-        r.append("Non-Cash:    ").append(String.format("%6d", response.getNonCashCount())).append("\n");
-        r.append("TOTAL:       ").append(String.format("%6d", response.getTotalTransactionCount())).append("\n");
-        r.append("\n");
-
-        r.append("--------------------------------\n");
-        r.append("AMOUNTS\n");
-        r.append("--------------------------------\n");
-        r.append("Cash Disp:  ").append(response.getTotalCashDispensedFormatted()).append("\n");
-        r.append("Non-Cash:   ").append(response.getTotalNonCashFormatted()).append("\n");
-        r.append("Surcharges: ").append(response.getTotalSurchargesFormatted()).append("\n");
-        r.append("\n");
-
-        r.append("================================\n");
-        if (batchClosed) {
-            r.append("   BATCH CLOSED SUCCESSFULLY\n");
-            r.append("================================\n");
-        }
-        r.append("\n\n\n");
-
-        final String receipt = r.toString();
+        // BATCH-01 (6.2.27): the text now comes from BatchCloseSlip (byte-for-byte the 6.2.26 slip),
+        // shared with the automatic close
+        final String receipt = castech.emvtxn.atm.report.BatchCloseSlip.hostTotals(
+                response, batchClosed, batchId, System.currentTimeMillis());
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -2515,6 +2581,15 @@ public class MainActivity extends AppCompatActivity {
                 if (fragment instanceof Fragment_page_receipt) {
                     Log.d(TAG, "Calling refreshDisplay on Receipt fragment");
                     ((Fragment_page_receipt) fragment).refreshDisplay();
+                }
+            }
+            // AMT-05 (6.2.23): every showing of the amount screen starts empty. The pager keeps the fragment
+            // (and its typed amount) while the view is torn down, and its setUserVisibleHint reset is skipped
+            // while it is detached; a first visit instantiates a fresh fragment, so nothing to clear there.
+            if (pageIndex == GlobalDef.d_PAGE_AMOUNT_SELECTION) {
+                Fragment fragment = mSectionsPagerAdapter.getCachedFragment(pageIndex);
+                if (fragment instanceof Fragment_page_amount_selection) {
+                    ((Fragment_page_amount_selection) fragment).onShown();
                 }
             }
             // TIP-01: the pager does not resume/pause adjacent pages — tell the tip page explicitly,
@@ -3123,7 +3198,14 @@ public class MainActivity extends AppCompatActivity {
         // "please wait", poll until ready and then proceed automatically (bounded).
         if (!isTransactionReady()) {
             if (txnReadyRetryCount < TXN_READY_MAX_RETRIES) {
-                txnReadyRetryCount++;
+                // KEY-03: a running key download is waited out, not counted against the
+                // retry budget; one 88 on a busy MUX can outlast the whole budget, and the
+                // customer was told "not ready" while the key they needed was arriving.
+                // BATCH-01: an automatic batch close is waited out the same way.
+                if (atmHostService == null || (!atmHostService.isKeyDownloadInProgress()
+                        && !atmHostService.isBatchCloseInProgress())) {
+                    txnReadyRetryCount++;
+                }
                 Log.w(TAG, "Transaction not ready — waiting for key download (attempt "
                         + txnReadyRetryCount + "/" + TXN_READY_MAX_RETRIES
                         + ", hostReady=" + isAtmHostServiceReady()
@@ -3136,9 +3218,11 @@ public class MainActivity extends AppCompatActivity {
                 // means a customer's button press starts the fetch the moment it's
                 // possible; guarded so a 120s in-flight download isn't piled on,
                 // and the service-level skip/coalesce dedupes everything else.
+                // BATCH-01 review I2: never beside an automatic batch close's 87 either.
                 if (atmHostService != null && atmHostService.isInitialized()
                         && !atmHostService.hasValidWorkingKey()
-                        && !atmHostService.isKeyDownloadInProgress()) {
+                        && castech.emvtxn.atm.host.KeyRenewalPolicy.mayStartDownload(
+                                atmHostService.isKeyDownloadInProgress(), atmHostService.isBatchCloseInProgress())) {
                     Log.w(TAG, "Readiness gate: no working key and no download running — kicking renewal");
                     performStartupKeyRenewal();
                 }
@@ -4458,9 +4542,10 @@ public class MainActivity extends AppCompatActivity {
                         if (intRtn != 0xA0000001 && intRtn != 0x80000021 && intRtn != 0xA00000E9) {
                             // Set decline result so receipt page shows error
                             if (GlobalPara.atmMode) {
+                                // TAP-05 (6.2.21): the kernel's code for the journal, plain words for the customer
                                 GlobalPara.transactionResult = 0x0003; // Decline
-                                GlobalPara.atmResponseCode = String.format("%08X", intRtn);
-                                GlobalPara.atmResponseMessage = "Contactless read error - " + String.format("0x%08X", intRtn);
+                                GlobalPara.atmResponseCode = TapReadError.code(intRtn);
+                                GlobalPara.atmResponseMessage = TapReadError.reason(intRtn);
                                 GlobalPara.atmHostCallSuccess = false;
                             }
                             ui_ShowMsg("Transaction Error !\n");
@@ -4610,12 +4695,35 @@ public class MainActivity extends AppCompatActivity {
                             // Set decline result so receipt page shows error
                             if (GlobalPara.atmMode) {
                                 GlobalPara.transactionResult = 0x0003; // Decline
-                                GlobalPara.atmResponseCode = String.format("%08X", intRtn);
-                                GlobalPara.atmResponseMessage = "Card analysis error - " + String.format("0x%08X", intRtn);
+                                GlobalPara.atmResponseCode = TapReadError.code(intRtn);          // TAP-05
+                                GlobalPara.atmResponseMessage = TapReadError.reason(intRtn);
                                 GlobalPara.atmHostCallSuccess = false;
                             }
                             ui_ShowMsg("analyzeTransactionEx Error !");
                             break;
+                        }
+
+                        // TAP-03 (6.2.21): an ATM has no offline approval. The kernel's verdict decides
+                        // whether this tap goes to the host at all, and only "online" (0x0004) does.
+                        // An offline approval (0x0002) or decline (0x0003) used to fall through with
+                        // the host never contacted: the slip then read STATUS: APPROVED from the EMV
+                        // code alone, cash was handed out and the cardholder was never charged, and
+                        // the journal row was CANCELLED, so nobody saw it (field, 2026-10-27).
+                        // Decided before the PIN prompt so nobody types a PIN for a tap that goes
+                        // nowhere. Ends as a terminal DECLINE with a reason: the receipt, the journal
+                        // row (pushed to MyView) and the register reply all say so. See TapOutcome.
+                        if (GlobalPara.atmMode) {
+                            final TapOutcome.Decision tap = TapOutcome.decide(rcDataAnalyze.transResult);
+                            if (!TapOutcome.sendsToHost(tap)) {
+                                Log.e(TAG, "TAP-03: contactless kernel verdict " + String.format("0x%04X", rcDataAnalyze.transResult)
+                                        + " (" + tap + ") - declining at the terminal, host NOT contacted");
+                                GlobalPara.transactionResult = 0x0003; // Decline
+                                GlobalPara.atmResponseCode = TapOutcome.responseCode(tap, rcDataAnalyze.transResult);
+                                GlobalPara.atmResponseMessage = TapOutcome.reason(tap);
+                                GlobalPara.atmHostCallSuccess = false;
+                                ui_ShowMsg("Please insert card\n");
+                                break;
+                            }
                         }
 
                         // ATM MODE: Request PIN entry for contactless (tap) transactions
@@ -6139,7 +6247,12 @@ public class MainActivity extends AppCompatActivity {
         if (isDukptBuild()) {
             return true;  // hardware-injected PIN key, no working-key download
         }
-        return atmHostService != null && atmHostService.hasWorkingKeys();
+        // KEY-03: also wait out a running key download (startup, the idle key watch, a
+        // 76 re-key) so the sale never shares the host connection with a Type 88.
+        // BATCH-01: and an automatic batch close (its Type 87 holds the host connection).
+        return atmHostService != null && atmHostService.hasWorkingKeys()
+                && !atmHostService.isKeyDownloadInProgress()
+                && !atmHostService.isBatchCloseInProgress();
     }
 
     private boolean requestATMPin() {

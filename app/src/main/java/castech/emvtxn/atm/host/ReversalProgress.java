@@ -17,6 +17,18 @@ public final class ReversalProgress {
 
     public enum Kind { DRAIN, RECORD, OTHER }
 
+    // G5 (6.2.28): these bodies reach the screen and the receipt. No dashes, no "TFI".
+    // MainActivity.applyReversalStatusToReceipt keys on "in progress", "approved", "complete".
+    public static final String BODY_IN_PROGRESS    = "Reversal in progress";
+    public static final String BODY_APPROVED       = "Reversal approved";
+    public static final String BODY_PENDING        = "Reversal pending. CALL SUPPORT.";
+    public static final String BODY_OUT_OF_SERVICE = "Out of service. CALL SUPPORT.";
+    public static final String BODY_STALE          = "Reversal not sent. CALL SUPPORT.";
+
+    public static String bodyComplete(int sent) {
+        return "Reversal complete (" + sent + " sent)";
+    }
+
     static final String DRAIN_PREFIX  = "[DRAIN] ";
     static final String RECORD_OPEN   = "[REVERSAL:";
     static final String LEGACY_PREFIX = "[REVERSAL] ";

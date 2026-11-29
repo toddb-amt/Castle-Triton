@@ -23,11 +23,20 @@ public final class ReversalGatePolicy {
 
     private ReversalGatePolicy() {}
 
-    /** Failed (retry-exhausted) records at which the terminal stops taking customers. */
+    /** Undelivered (FAILED or STALE) records at which the terminal stops taking customers. */
     public static final int SAFETY_STOP_FAILED_RECORDS = 2;
 
-    public static final String MSG_PROCESSING     = "Please wait — processing pending transactions";
-    public static final String MSG_OUT_OF_SERVICE = "Out of service — pending reversals, contact TFI";
+    // G5 (6.2.28): shown to people. No "TFI", no phone number, no dashes.
+    public static final String MSG_PROCESSING     = "Please wait. Processing a previous transaction.";
+    public static final String MSG_OUT_OF_SERVICE = "OUT OF SERVICE. CALL SUPPORT.";
+
+    // Admin screen texts (review I4).
+    public static final String ADMIN_OUT_OF_SERVICE =
+            "OUT OF SERVICE: " + SAFETY_STOP_FAILED_RECORDS + " or more undelivered reversals. "
+            + "Resolve them (Retry works only for failed ones) to restore service.";
+    public static final String ADMIN_IN_SERVICE_UNDELIVERED =
+            "In service. Failed reversals are retried automatically up to 3 times; not-sent ones need Resolve.";
+    public static final String ADMIN_RESOLVED = "Reversal resolved and kept in history";
 
     public enum Outcome {
         /** Take the transaction. */
@@ -58,10 +67,10 @@ public final class ReversalGatePolicy {
     /**
      * @param drainRunning a drain loop is currently executing
      * @param activeCount  records with an active status (see {@link #isActive})
-     * @param failedCount  records with {@code STATUS_FAILED}
+     * @param undeliveredCount records that are FAILED or STALE (see {@link #isUndelivered}); REV-06
      */
-    public static Decision decide(boolean drainRunning, int activeCount, int failedCount) {
-        if (failedCount >= SAFETY_STOP_FAILED_RECORDS) {
+    public static Decision decide(boolean drainRunning, int activeCount, int undeliveredCount) {
+        if (undeliveredCount >= SAFETY_STOP_FAILED_RECORDS) {
             return new Decision(Outcome.OUT_OF_SERVICE, MSG_OUT_OF_SERVICE);
         }
         if (drainRunning) {
@@ -91,5 +100,16 @@ public final class ReversalGatePolicy {
      */
     public static boolean isRetryable(String status) {
         return isActive(status) || PendingReversal.STATUS_FAILED.equals(status);
+    }
+
+    /**
+     * REV-06 (6.2.28): a reversal that has not reached the host and is no longer being
+     * tried on its own: FAILED or STALE. These count toward the safety stop. (Counting
+     * FAILED alone would switch the stop off, since a FAILED record turns STALE at the
+     * next transaction.)
+     */
+    public static boolean isUndelivered(String status) {
+        return PendingReversal.STATUS_FAILED.equals(status)
+                || PendingReversal.STATUS_STALE.equals(status);
     }
 }

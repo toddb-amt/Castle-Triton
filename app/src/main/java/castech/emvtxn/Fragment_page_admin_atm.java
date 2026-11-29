@@ -83,10 +83,14 @@ public class Fragment_page_admin_atm extends Fragment {
     private Button btnRequestNewKey;
     private Button btnTestPrinter;
 
-    // WiFi configuration
-    private TextView txvWifiStatus;
-    private Button btnWifiStatus;
-    private Button btnWifiSettings;   // ADM-09: opens the Android Wi‑Fi panel
+    // Network Configuration (NET-03, 6.2.28): one button per native settings page
+    private Button btnWifiSettings;     // ADM-09: opens the Android Wi‑Fi panel
+    private Button btnEthernetSettings; // NET-02: opens the native Ethernet settings page
+    private Button btnMobileSettings;   // NET-03: opens the native mobile network (SIM) page
+    /** Re-renders the Network Configuration card while Admin is in front and the network changes. */
+    private android.net.ConnectivityManager.NetworkCallback adminNetworkCallback;
+    private final android.os.Handler networkCardHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable networkCardRefresh = () -> { if (isAuthenticated && isAdded()) renderNetworkCard(); };
     /** Set while the code (not the operator) moves the WiFi switch. */
     private Button btnTestCardReader;
     private Button btnSaveSettings;
@@ -187,13 +191,50 @@ public class Fragment_page_admin_atm extends Fragment {
     @Override
     public void onResume() {
         super.onResume();
-        refreshWifiStatus();   // back from the Wi‑Fi panel: show the result (ADM-09)
+        // NET-03: back from a Wi-Fi / Ethernet / mobile settings page, show the result; then keep
+        // the card live while Admin is in front (docking, Wi-Fi joining, LTE taking over).
+        if (isAuthenticated) renderNetworkCard();
+        registerAdminNetworkCallback();
         // Reset pinDialogShown if we're coming back to admin and not authenticated
         if (!isAuthenticated) {
             pinDialogShown = false;
         }
         // Refresh reversal status — host may have been initialized since fragment created
         updateReversalStatus();
+    }
+
+    @Override
+    public void onPause() {
+        super.onPause();
+        unregisterAdminNetworkCallback();
+    }
+
+    /** NET-03: network changes while Admin is resumed re-render the card (debounced, they come in bursts). */
+    private void registerAdminNetworkCallback() {
+        if (adminNetworkCallback != null || getContext() == null) return;
+        android.net.ConnectivityManager cm = (android.net.ConnectivityManager)
+                getContext().getApplicationContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm == null) return;
+        adminNetworkCallback = new android.net.ConnectivityManager.NetworkCallback() {
+            private void changed() {
+                networkCardHandler.removeCallbacks(networkCardRefresh);
+                networkCardHandler.postDelayed(networkCardRefresh, 1000);
+            }
+            @Override public void onAvailable(android.net.Network n) { changed(); }
+            @Override public void onLost(android.net.Network n) { changed(); }
+            @Override public void onLinkPropertiesChanged(android.net.Network n, android.net.LinkProperties lp) { changed(); }
+        };
+        try { cm.registerDefaultNetworkCallback(adminNetworkCallback); }
+        catch (Throwable t) { adminNetworkCallback = null; Log.w(TAG, "admin network callback: " + t.getMessage()); }
+    }
+
+    private void unregisterAdminNetworkCallback() {
+        networkCardHandler.removeCallbacks(networkCardRefresh);
+        if (adminNetworkCallback == null || getContext() == null) return;
+        android.net.ConnectivityManager cm = (android.net.ConnectivityManager)
+                getContext().getApplicationContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+        try { if (cm != null) cm.unregisterNetworkCallback(adminNetworkCallback); } catch (Throwable ignore) {}
+        adminNetworkCallback = null;
     }
 
     @Override
@@ -266,28 +307,22 @@ public class Fragment_page_admin_atm extends Fragment {
         switchAutoReboot = rootView.findViewById(R.id.switchAutoReboot);
         btnApplyKiosk = rootView.findViewById(R.id.btnApplyKiosk);
 
-        // WiFi configuration
-        txvWifiStatus = rootView.findViewById(R.id.txvWifiStatus);
-        btnWifiStatus = rootView.findViewById(R.id.btnWifiStatus);
+        // Network Configuration (NET-03)
         btnWifiSettings = rootView.findViewById(R.id.btnWifiSettings);
-        setupWifiSection();
+        btnEthernetSettings = rootView.findViewById(R.id.btnEthernetSettings);
+        btnMobileSettings = rootView.findViewById(R.id.btnMobileSettings);
+        setupNetworkButtons();
     }
 
-    // ==================== WiFi Configuration ====================
-    // Wi‑Fi (ADM-09, 6.2.15): the Android Wi‑Fi panel does the choosing and the password; our part is
-    // one button and the status line below it. The typed SSID / password / security form, the scan
-    // pick-list and the power switch that lived here (6.2.10 ADM-08) are gone — the panel has them all.
-    // Status still reads Castle's settings service (binder, off the UI thread).
+    // ==================== Network Configuration ====================
+    // NET-03 (6.2.28): one section for Wi-Fi, Ethernet and mobile. The status is the Network card
+    // (renderNetworkCard), kept live by onResume and the admin network callback; each button opens
+    // the terminal's native page (ADM-09 Wi-Fi panel since 6.2.15). No Refresh button, no switches.
 
-    private void setupWifiSection() {
-        if (btnWifiSettings != null) {
-            btnWifiSettings.setOnClickListener(v -> openWifiPanel());
-        }
-        if (btnWifiStatus != null) {
-            btnWifiStatus.setOnClickListener(v -> refreshWifiStatus());
-        }
-        // Show current state when the admin screen opens
-        refreshWifiStatus();
+    private void setupNetworkButtons() {
+        if (btnWifiSettings != null) btnWifiSettings.setOnClickListener(v -> openWifiPanel());
+        if (btnEthernetSettings != null) btnEthernetSettings.setOnClickListener(v -> openEthernetSettings());
+        if (btnMobileSettings != null) btnMobileSettings.setOnClickListener(v -> openMobileSettings());
     }
 
     /**
@@ -312,72 +347,62 @@ public class Fragment_page_admin_atm extends Fragment {
     }
 
 
-    private void refreshWifiStatus() {
-        new Thread(() -> {
-            String status;
-            String currentSsid = null;
-            try {
-                CTOS.CtSettings settings = new CTOS.CtSettings();
-                java.util.Map<?, ?> cfg = settings.getWifiConfig();
-                if (cfg == null || cfg.isEmpty()) {
-                    status = "WiFi: no configuration returned";
-                } else {
-                    StringBuilder sb = new StringBuilder();
-                    for (java.util.Map.Entry<?, ?> e : cfg.entrySet()) {
-                        sb.append(e.getKey()).append(": ").append(e.getValue()).append("\n");
-                        // Remember the connected SSID so we can prefill the field
-                        String k = String.valueOf(e.getKey()).toLowerCase();
-                        if (k.contains("ssid") && e.getValue() != null) {
-                            currentSsid = String.valueOf(e.getValue())
-                                    .replace("\"", "").trim();
-                        }
-                    }
-                    status = sb.toString().trim();
-                }
-            } catch (Throwable t) {
-                status = "WiFi status unavailable: " + t.getMessage();
-                Log.w(TAG, "getWifiConfig failed: " + t.getMessage());
-            }
-
-            // Fallback for the current SSID: WifiManager connection info (works
-            // when the Castles config map doesn't include an ssid field)
-            if (currentSsid == null || currentSsid.isEmpty()
-                    || "<unknown ssid>".equalsIgnoreCase(currentSsid)) {
-                try {
-                    android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager)
-                            requireContext().getApplicationContext()
-                                    .getSystemService(android.content.Context.WIFI_SERVICE);
-                    android.net.wifi.WifiInfo info = wm.getConnectionInfo();
-                    if (info != null && info.getSSID() != null) {
-                        String s = info.getSSID().replace("\"", "").trim();
-                        if (!s.isEmpty() && !"<unknown ssid>".equalsIgnoreCase(s)) {
-                            currentSsid = s;
-                        }
-                    }
-                } catch (Throwable ignore) {}
-            }
-
-            final String st = status;
-            final String ssid = currentSsid;
-            if (getActivity() != null) {
-                getActivity().runOnUiThread(() -> {
-                    if (txvWifiStatus != null) {
-                        txvWifiStatus.setText(ssid != null && !ssid.isEmpty()
-                                ? "Connected: " + ssid + "\n" + st : st);
-                    }
-                });
-            }
-        }).start();
+    /**
+     * NET-02 (6.2.28): opens the terminal's own Ethernet settings page (on/off and IP settings for
+     * the LAN cradle). Back returns here. No switch of ours, by owner decision.
+     */
+    private void openEthernetSettings() {
+        if (getContext() == null) return;
+        try {
+            startActivity(new android.content.Intent(AdminNetwork.ETHERNET_SETTINGS_ACTION));
+            Log.d(TAG, "Ethernet settings opened");
+        } catch (android.content.ActivityNotFoundException none) {
+            Toast.makeText(getContext(), "Ethernet settings are not available on this terminal", Toast.LENGTH_LONG).show();
+            Log.e(TAG, "No Ethernet settings activity on this build");
+        }
     }
 
-    private void setWifiStatusText(final String text) {
-        if (getActivity() != null) {
-            getActivity().runOnUiThread(() -> {
-                if (txvWifiStatus != null) {
-                    txvWifiStatus.setText(text);
-                }
-            });
+    /**
+     * NET-03 (6.2.28): opens the terminal's mobile network page (SIM, mobile data, APN); "Network &amp;
+     * internet" if a build lacks it. APN itself stays CasHUB-managed (6.2.10).
+     */
+    private void openMobileSettings() {
+        if (getContext() == null) return;
+        try {
+            startActivity(new android.content.Intent(AdminNetwork.MOBILE_SETTINGS_ACTION));
+            Log.d(TAG, "Mobile network settings opened");
+        } catch (android.content.ActivityNotFoundException noMobile) {
+            try {
+                startActivity(new android.content.Intent(AdminNetwork.MOBILE_FALLBACK_ACTION));
+                Log.w(TAG, "Mobile network page not available - opened Network & internet instead");
+            } catch (android.content.ActivityNotFoundException none) {
+                Toast.makeText(getContext(), "Mobile network settings are not available on this terminal", Toast.LENGTH_LONG).show();
+                Log.e(TAG, "No mobile network settings activity on this build");
+            }
         }
+    }
+
+    /**
+     * NET-03/NET-04: what Castle's settings service knows about the joined Wi-Fi (keys lower-cased:
+     * the SSID key, networktype = security, mac, dhcp, ...). Its map carries the SSID even where
+     * WifiInfo hides it. Its address fields are the STATIC settings (0.0.0.0 on DHCP), so the card
+     * takes live addresses from LinkProperties instead. Binder call: worker thread only.
+     */
+    private static java.util.Map<String, String> castlesWifiConfig() {
+        java.util.Map<String, String> out = new java.util.HashMap<>();
+        try {
+            java.util.Map<?, ?> cfg = new CTOS.CtSettings().getWifiConfig();
+            if (cfg != null) {
+                for (java.util.Map.Entry<?, ?> e : cfg.entrySet()) {
+                    if (e.getKey() == null || e.getValue() == null) continue;
+                    String k = String.valueOf(e.getKey()).toLowerCase(java.util.Locale.US);
+                    out.put(k.contains("ssid") ? "ssid" : k, String.valueOf(e.getValue()).replace("\"", "").trim());
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "getWifiConfig failed: " + t.getMessage());
+        }
+        return out;
     }
 
     private void setupListeners() {
@@ -567,8 +592,7 @@ public class Fragment_page_admin_atm extends Fragment {
         setSectionEnabled(R.id.hdrHostSettings, R.id.hdrReversal,     true);
         // Normal-admin sections — always active once authenticated
         setSectionEnabled(R.id.hdrReversal,     R.id.hdrHistory,      true);
-        setSectionEnabled(R.id.hdrHistory,      R.id.hdrWifi,         true);
-        setSectionEnabled(R.id.hdrWifi,         R.id.hdrDiagnostics,  true);
+        setSectionEnabled(R.id.hdrHistory,      R.id.hdrDiagnostics,  true);  // WiFi section folded into Network Configuration (NET-03)
         setSectionEnabled(R.id.hdrDiagnostics,  R.id.hdrKiosk,        true);
         // Kiosk is the last section — 0 = "to end of column"
         setSectionEnabled(R.id.hdrKiosk,        0,                    sup);
@@ -581,6 +605,7 @@ public class Fragment_page_admin_atm extends Fragment {
 
         setViewEnabledDimmed(rootView.findViewById(R.id.btnRequestNewKey), true);
         renderManagedConfig();
+        updateTerminalInfo();   // NET-03: now carries time zone + notification sounds, so refresh on each entry
         renderNetworkCard();
         renderReportingLine();
         updateHistoryStats();
@@ -772,8 +797,11 @@ public class Fragment_page_admin_atm extends Fragment {
                     ? "Flat fee: $" + Money.dollars(Money.toCents(GlobalPara.atmFlatFeeAmount))
                     : "Percentage fee: " + String.format(java.util.Locale.US, "%.2f", GlobalPara.atmPercentageFee) + " %";
             castech.emvtxn.admin.AdminPinStore pinStore = getContext() != null ? new castech.emvtxn.admin.AdminPinStore(getContext()) : null;
-            txvFeeConfig.setText(fee + "\nTips: " + (GlobalPara.atmTipsEnabled ? "on (" + GlobalPara.atmTipPresets.describe() + ")" : "off")
+            txvFeeConfig.setText(fee + "\nTips: " + (GlobalPara.atmTipsEnabled ? "on (" + GlobalPara.atmTipPresets.describe()
+                    + (GlobalPara.atmTipRounding == TipRounding.NONE ? "" : "; " + GlobalPara.atmTipRounding.describe()) + ")" : "off")
                     + "  ·  Swipe: " + (GlobalPara.atmSwipeEnabled ? "on" : "off")
+                    + "  ·  Receipt: " + (GlobalPara.atmReceiptPrinting ? "on" : "off")
+                    + "\n" + castech.emvtxn.atm.host.AtmHostService.autoBatchStatusLine(getContext())   // BATCH-01
                     + "\nMerchant Admin PIN: " + (pinStore != null && pinStore.isAdminConfigured() ? "from CasHUB" : "NOT pushed")
                     + "  ·  Super PIN: " + superPinLabel(pinStore));
         }
@@ -848,30 +876,84 @@ public class Fragment_page_admin_atm extends Fragment {
         new Thread(() -> {
             StringBuilder sb = new StringBuilder();
             try {
-                // Transport in use
-                String transport = "none";
+                // Transport in use, then its own line, then the live IP details (NET-04, 6.2.28)
+                String transport = null;
+                boolean validated = false;
+                String cellType = null;
+                java.util.List<String> lines = new java.util.ArrayList<>();
                 android.net.ConnectivityManager cm = (android.net.ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
                 if (cm != null) {
                     android.net.Network n = cm.getActiveNetwork();
                     android.net.NetworkCapabilities caps = n == null ? null : cm.getNetworkCapabilities(n);
+                    android.net.LinkProperties lp = n == null ? null : cm.getLinkProperties(n);
+                    Boolean dhcp = null;
+                    String mac = null;
                     if (caps != null) {
-                        if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)) transport = "WiFi";
-                        else if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)) transport = "Cellular";
-                        else if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)) transport = "Ethernet";
-                        if (!caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)) transport += " (no internet)";
+                        validated = caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                        boolean hasDhcpServer = lp != null && android.os.Build.VERSION.SDK_INT >= 30 && lp.getDhcpServerAddress() != null;
+                        if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)) {
+                            transport = "WiFi";
+                            java.util.Map<String, String> wc = castlesWifiConfig();
+                            android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager) ctx.getSystemService(Context.WIFI_SERVICE);
+                            android.net.wifi.WifiInfo wi = wm == null ? null : wm.getConnectionInfo();
+                            if (wi != null) {
+                                // ADM-11 signal/band, NET-03 network name, NET-04 link speed + security
+                                String ssid = wc.containsKey("ssid") ? wc.get("ssid") : wi.getSSID();
+                                lines.add(castech.emvtxn.net.WifiDetails.line(ssid, wi.getRssi(), wi.getFrequency(),
+                                        wi.getLinkSpeed(), wc.get("networktype")));
+                            }
+                            String d = wc.get("dhcp");
+                            dhcp = hasDhcpServer ? Boolean.TRUE
+                                    : d == null ? null : Boolean.valueOf("true".equalsIgnoreCase(d) || "enable".equalsIgnoreCase(d) || "1".equals(d));
+                            mac = wc.get("mac");
+                        } else if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)) {
+                            transport = "Ethernet";
+                            lines.add(castech.emvtxn.net.EthernetDetails.line(lp == null ? null : lp.getInterfaceName()));
+                            dhcp = hasDhcpServer;   // the cradle LAN is DHCP or a static IpConfiguration
+                            try {   // the Ethernet NetworkInfo carries the interface MAC as its extra info
+                                android.net.NetworkInfo ni = cm.getNetworkInfo(n);
+                                if (ni != null) mac = ni.getExtraInfo();
+                            } catch (Throwable ignore) {}
+                        } else if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                            transport = "Cellular";   // SIM/carrier lines follow below; DHCP/static not meaningful
+                        }
                     }
+                    if (transport != null && lp != null) {
+                        String ip = null, gw = null; int prefix = 0;
+                        for (android.net.LinkAddress la : lp.getLinkAddresses()) {
+                            if (la.getAddress() instanceof java.net.Inet4Address) { ip = la.getAddress().getHostAddress(); prefix = la.getPrefixLength(); break; }
+                        }
+                        for (android.net.RouteInfo r : lp.getRoutes()) {
+                            if (r.isDefaultRoute() && r.getGateway() instanceof java.net.Inet4Address
+                                    && !r.getGateway().isAnyLocalAddress()) { gw = r.getGateway().getHostAddress(); break; }
+                        }
+                        lines.add(castech.emvtxn.net.NetworkDetails.ipLine(ip, prefix, gw, dhcp));
+                        java.util.List<String> dns4 = new java.util.ArrayList<>(), dns6 = new java.util.ArrayList<>();
+                        for (java.net.InetAddress a : lp.getDnsServers()) {
+                            (a instanceof java.net.Inet4Address ? dns4 : dns6).add(a.getHostAddress());
+                        }
+                        String dnsLine = castech.emvtxn.net.NetworkDetails.dnsLine(dns4.isEmpty() ? dns6 : dns4);
+                        if (dnsLine != null) lines.add(dnsLine);
+                        String macLine = castech.emvtxn.net.NetworkDetails.macLine(mac);
+                        if (macLine != null) lines.add(macLine);
+                        android.net.ProxyInfo px = lp.getHttpProxy();
+                        String pxLine = px == null ? null : castech.emvtxn.net.NetworkDetails.proxyLine(px.getHost(), px.getPort());
+                        if (pxLine != null) lines.add(pxLine);
+                    }
+                    // NET-04: LTE / NR for the SIM line, from the cellular network even when it is standby
+                    try {
+                        for (android.net.Network cn : cm.getAllNetworks()) {
+                            android.net.NetworkCapabilities cc = cm.getNetworkCapabilities(cn);
+                            if (cc != null && cc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                                android.net.NetworkInfo ci = cm.getNetworkInfo(cn);
+                                if (ci != null && ci.getSubtypeName() != null && !ci.getSubtypeName().isEmpty()) { cellType = ci.getSubtypeName(); break; }
+                            }
+                        }
+                    } catch (Throwable ignore) {}
                 }
-                sb.append("In use: ").append(transport).append("\n");
-                // TZ-01: the live zone, so a field tech can confirm the CasHUB time_zone without a cable
-                sb.append("Time zone: ").append(castech.emvtxn.TimeZoneApplier.currentZoneSummary());
-                String tzLast = castech.emvtxn.TimeZoneApplier.lastResult();
-                if (tzLast.startsWith("failed")) sb.append(" — CasHUB time_zone ").append(tzLast);
-                sb.append("\n");
-                // SND-01: whether the CasHUB update chime is silenced on this terminal, without a cable
-                sb.append("Notification sounds: ").append(castech.emvtxn.NotificationSoundsApplier.currentSummary(ctx));
-                String sndLast = castech.emvtxn.NotificationSoundsApplier.lastResult();
-                if (sndLast.startsWith("failed")) sb.append(" — ").append(sndLast);
-                sb.append("\n");
+                sb.append(castech.emvtxn.net.NetworkDetails.inUse(transport, validated)).append("\n");
+                for (String l : lines) sb.append(l).append("\n");
+                // Time zone and notification sounds moved to Terminal Information (NET-03, 6.2.28)
 
                 // Cellular
                 android.telephony.TelephonyManager tm = (android.telephony.TelephonyManager) ctx.getSystemService(Context.TELEPHONY_SERVICE);
@@ -901,6 +983,7 @@ public class Fragment_page_admin_atm extends Fragment {
                         } catch (Throwable ignore) {}
                         sb.append("SIM: ").append(simCarrier.isEmpty() ? "present" : simCarrier)
                           .append("  ·  Network: ").append(netCarrier.isEmpty() ? "not registered" : netCarrier)
+                          .append(cellType != null ? " " + cellType : "")
                           .append("  ·  Data: ").append(data)
                           .append(bars >= 0 ? "  ·  Signal " + bars + "/4" : "").append("\n");
                         sb.append("APN in use: ").append(castech.emvtxn.net.ApnApplier.currentApnSummary()).append("\n");
@@ -1030,6 +1113,18 @@ public class Fragment_page_admin_atm extends Fragment {
         String info = "Terminal: S1F4 PRO\n" +
                      "App Version: " + MainActivity.APP_VERSION + "\n" +
                      "Serial: " + getDeviceSerial();
+        // NET-03 (6.2.28): moved here from the Network card. TZ-01: the live zone, so a field tech can
+        // confirm the CasHUB time_zone without a cable; SND-01: whether the update chime is silenced.
+        String tz = "Time zone: " + castech.emvtxn.TimeZoneApplier.currentZoneSummary();
+        String tzLast = castech.emvtxn.TimeZoneApplier.lastResult();
+        if (tzLast.startsWith("failed")) tz += " — CasHUB time_zone " + tzLast;
+        info += "\n" + tz;
+        if (getContext() != null) {
+            String snd = "Notification sounds: " + castech.emvtxn.NotificationSoundsApplier.currentSummary(getContext());
+            String sndLast = castech.emvtxn.NotificationSoundsApplier.lastResult();
+            if (sndLast.startsWith("failed")) snd += " — " + sndLast;
+            info += "\n" + snd;
+        }
         if (txvTerminalInfo != null) {
             txvTerminalInfo.setText(info);
         }
@@ -1282,17 +1377,15 @@ public class Fragment_page_admin_atm extends Fragment {
 
         String gateText;
         switch (gate.outcome) {
-            case OUT_OF_SERVICE:   gateText = "OUT OF SERVICE — safety stop ("
-                    + castech.emvtxn.atm.host.ReversalGatePolicy.SAFETY_STOP_FAILED_RECORDS
-                    + "+ failed). Resolve or retry to restore service."; break;
-            case WAIT_DRAIN_RUNNING: gateText = "Drain running — customers wait"; break;
-            case WAIT_START_DRAIN:   gateText = "Active records — next customer starts the drain"; break;
+            case OUT_OF_SERVICE:   gateText = castech.emvtxn.atm.host.ReversalGatePolicy.ADMIN_OUT_OF_SERVICE; break;
+            case WAIT_DRAIN_RUNNING: gateText = "Reversal running. Customers wait."; break;
+            case WAIT_START_DRAIN:   gateText = "Reversal waiting. The next customer starts it."; break;
             default:                 gateText = backlog.failedCount > 0
-                    ? "In service — failed record(s) retried in background every 15 min"
+                    ? castech.emvtxn.atm.host.ReversalGatePolicy.ADMIN_IN_SERVICE_UNDELIVERED
                     : "In service"; break;
         }
         txvReversalStatus.setText("Pending Reversals: " + records.size()
-                + " (active " + backlog.activeCount + ", failed " + backlog.failedCount + ")\n" + gateText);
+                + " (active " + backlog.activeCount + ", undelivered " + backlog.failedCount + ")\n" + gateText);
         if (btnProcessReversals != null) {
             btnProcessReversals.setEnabled(!records.isEmpty() && !backlog.drainRunning);
         }
@@ -1319,10 +1412,12 @@ public class Fragment_page_admin_atm extends Fragment {
             lp.bottomMargin = 8;
             card.setLayoutParams(lp);
 
-            boolean failed = castech.emvtxn.atm.host.ReversalPersistenceManager.PendingReversal.STATUS_FAILED
+            boolean stale = castech.emvtxn.atm.host.ReversalPersistenceManager.PendingReversal.STATUS_STALE
                     .equals(rec.getStatus());
+            // REV-06: FAILED and STALE are both undelivered (red); STALE can never be retried.
+            boolean failed = castech.emvtxn.atm.host.ReversalGatePolicy.isUndelivered(rec.getStatus());
             String last = rec.getLastAttemptTime() > 0 ? fmt.format(new java.util.Date(rec.getLastAttemptTime())) : "never";
-            String err = (rec.getLastError() == null || rec.getLastError().isEmpty()) ? "—" : rec.getLastError();
+            String err = (rec.getLastError() == null || rec.getLastError().isEmpty()) ? "none" : rec.getLastError();
 
             TextView head = new TextView(getContext());
             head.setTextSize(13);
@@ -1330,7 +1425,8 @@ public class Fragment_page_admin_atm extends Fragment {
             head.setText(fmt.format(new java.util.Date(rec.getCreatedTime()))
                     + "  seq " + rec.getSequenceNumber()
                     + "  " + rec.getFormattedAmount()
-                    + "  " + rec.getStatus().toUpperCase(java.util.Locale.US));
+                    + "  " + (stale ? castech.emvtxn.atm.host.ReversalPersistenceManager.PendingReversal.STALE_DETAIL
+                                    : rec.getStatus().toUpperCase(java.util.Locale.US)));
             card.addView(head);
 
             TextView detail = new TextView(getContext());
@@ -1348,6 +1444,8 @@ public class Fragment_page_admin_atm extends Fragment {
             btnRetry.setText("Retry now");
             btnRetry.setTextSize(12);
             btnRetry.setOnClickListener(v -> retryReversal(hostService, rec));
+            btnRetry.setEnabled(!stale);           // REV-04: a stale reversal is never sent again
+            btnRetry.setAlpha(stale ? 0.4f : 1f);
             row.addView(btnRetry, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
             Button btnResolve = new Button(getContext());
             btnResolve.setText("Resolve…");
@@ -1403,7 +1501,7 @@ public class Fragment_page_admin_atm extends Fragment {
                     return;
                 }
                 boolean ok = hostService.resolveReversal(rec.getTransactionId(), reason, "super-admin");
-                Toast.makeText(getContext(), ok ? "Reversal resolved — kept in history" : "Record not found",
+                Toast.makeText(getContext(), ok ? castech.emvtxn.atm.host.ReversalGatePolicy.ADMIN_RESOLVED : "Record not found",
                         Toast.LENGTH_SHORT).show();
                 updateReversalStatus();
             })
@@ -1588,9 +1686,13 @@ public class Fragment_page_admin_atm extends Fragment {
             boolean jwtExpired = posConfig.isJwtExpired();
             int pending = (mainActivity != null && mainActivity.getAtmHostService() != null)
                     ? mainActivity.getAtmHostService().getPendingReversalCount() : 0;
+            // POS-18 (6.2.24): the drops this terminal saw, so a cycling link shows without proxy logs
+            String drops = castech.emvtxn.pos.PosLinkStats.get().snapshot(System.currentTimeMillis())
+                    .summary(java.util.TimeZone.getDefault());
             txvPosStatus.setText("POS state: " + state
                     + " | JWT: " + (jwtExpired ? "expired/missing" : "cached")
-                    + " | pending reversals: " + pending);
+                    + " | pending reversals: " + pending
+                    + "\n" + drops);
         }
     }
 

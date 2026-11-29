@@ -64,19 +64,28 @@ public final class AtmHostServiceGateway implements PosTerminalGateway {
         // every POS-driven transaction on a healthy terminal. The transaction path
         // dials on demand in both keep-alive modes; a real connectivity failure
         // surfaces from the transaction itself as host_unreachable.
-        return hostService.isInitialized()
-            && hostService.hasValidWorkingKey()
-            && !hostService.isTransactionInProgress()
-            && !GlobalPara.atmTransactionInProgress;
+        return getNotReadyReason().isEmpty();
+    }
+
+    /**
+     * KEY-01: the walk-up key test (a key is loaded), not the 4-hour clock; a running
+     * key download blocks the request. See {@link PosReadiness}.
+     */
+    @Override
+    public String getNotReadyReason() {
+        boolean initialized = hostService.isInitialized();
+        return PosReadiness.notReadyReason(
+                initialized,
+                initialized && hostService.hasWorkingKeys(),
+                initialized && hostService.isKeyDownloadInProgress(),
+                initialized && hostService.isTransactionInProgress(),
+                GlobalPara.atmTransactionInProgress,
+                initialized && hostService.isBatchCloseInProgress());
     }
 
     @Override
-    public String getNotReadyReason() {
-        if (!hostService.isInitialized())          return "host service not initialized";
-        if (!hostService.hasValidWorkingKey())     return "no working key loaded";
-        if (hostService.isTransactionInProgress()) return "transaction in progress";
-        if (GlobalPara.atmTransactionInProgress)   return "customer transaction in progress";
-        return "";
+    public void requestKeyDownload() {
+        hostService.requestKeyDownloadIfMissing();
     }
 
     @Override
@@ -225,7 +234,7 @@ public final class AtmHostServiceGateway implements PosTerminalGateway {
         // transaction page, which auto-starts card detection. The POS slot is armed either way;
         // Cancel on the tip screen answers user_cancelled through it, the watchdog covers it.
         final boolean tip = castech.emvtxn.TipQuote.offer(GlobalPara.atmTipsEnabled, balanceInquiry, amounts,
-                GlobalPara.atmTipPresets, castech.emvtxn.Money.toCents(GlobalPara.atmMinAmount),
+                GlobalPara.atmTipPresets, GlobalPara.atmTipRounding, castech.emvtxn.Money.toCents(GlobalPara.atmMinAmount),
                 castech.emvtxn.Money.toCents(GlobalPara.atmMaxAmount),
                 GlobalPara.atmUseFlatFee, GlobalPara.atmFlatFeeAmount, GlobalPara.atmPercentageFee);
         ui.runOnUi(tip ? ui::navigateToTipPage : ui::navigateToTransactionPage);
@@ -247,6 +256,12 @@ public final class AtmHostServiceGateway implements PosTerminalGateway {
         // error for a dead flowId. Answer immediately instead.
         if (!hostService.hasReversibleTransaction()) {
             callback.onError(PosWire.ERR_INVALID_REQUEST, "no transaction to reverse");
+            return;
+        }
+        // REV-04 (6.2.28, settled item 5): the last transaction is not the last Type 85 sent
+        // (a newer one went out, or it never reached the host). The terminal will not send it.
+        if (hostService.isLastTransactionStale()) {
+            callback.onError(PosWire.ERR_INVALID_REQUEST, "Reversal not sent: a newer transaction has completed");
             return;
         }
         // One reversal at a time: a second wrapper installed over the first would

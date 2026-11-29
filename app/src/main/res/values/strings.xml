@@ -16,12 +16,24 @@
 
     <!-- Service banner shown while the receipt printer is out of paper -->
     <string name="banner_out_of_paper">OUT OF PAPER — receipts shown on screen. Please note your transaction details.</string>
-    <string name="banner_reversal_pending">SERVICE REQUIRED — a prior transaction is awaiting reversal. Transactions continue.</string>
-    <string name="banner_out_of_service">OUT OF SERVICE — pending reversals. Contact TFI.</string>
+    <!-- G5 (6.2.28): no "TFI", no phone number, no dashes on screen. -->
+    <string name="banner_reversal_pending">A previous transaction could not be cancelled. CALL SUPPORT.</string>
+    <string name="banner_out_of_service">OUT OF SERVICE. CALL SUPPORT.</string>
     <!-- Customer disclaimer before a walk-up Withdrawal / Balance Inquiry (6.2.11) -->
     <string name="disclaimer_title">DISCLAIMER</string>
     <string name="disclaimer_body">This transaction may incur additional fees from your bank. Contact your bank for further details.</string>
     <string name="disclaimer_ok">OK</string>
     <string name="disclaimer_cancel">Cancel</string>
+
+    <!-- REV-03 reversal banner (frontline staff). No dashes in on-screen wording. -->
+    <string name="reversal_banner_title_in_progress">CANCELLING TRANSACTION</string>
+    <string name="reversal_banner_title_reversed">TRANSACTION CANCELLED</string>
+    <string name="reversal_banner_title_not_completed">CANCELLATION NOT COMPLETED</string>
+    <string name="reversal_banner_instruction_in_progress">Please wait</string>
+    <string name="reversal_banner_instruction_reversed">This transaction did not go through</string>
+    <string name="reversal_banner_instruction_not_completed">CALL SUPPORT</string>
+    <string name="reversal_banner_detail_reversed">The customer was not charged.</string>
+    <string name="reversal_banner_detail_not_completed">The customer may have been charged.</string>
+    <string name="reversal_banner_ok">OK</string>
 
 </resources>

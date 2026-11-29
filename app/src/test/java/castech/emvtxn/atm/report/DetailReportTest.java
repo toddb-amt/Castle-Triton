@@ -208,6 +208,51 @@ public class DetailReportTest {
         assertTrue(out, lineStartingWith(out, "Total").endsWith("$67.00"));      // 60.00 + 7.00; the tip is inside
     }
 
+    private static DetailReport.Header closedHeader(castech.emvtxn.atm.BatchClose how) {
+        return new DetailReport.Header(3, T0 - 5 * 3600_000L, T0, "MS00TEST", T0 - 600_000L, how);
+    }
+
+    @Test
+    public void closedBatchHeaderShowsCloseAndAuto() {
+        String out = DetailReport.render(closedHeader(castech.emvtxn.atm.BatchClose.automatic(null)), new ArrayList<ReportRow>());
+        String closed = lineStartingWith(out, "Closed ");
+        assertTrue(closed, closed.contains("Auto-closed"));
+        assertFalse(out.contains("Host totals not reset"));
+    }
+
+    @Test
+    public void closedBatchNotResetLine() {
+        String out = DetailReport.render(closedHeader(castech.emvtxn.atm.BatchClose.automaticHostNotReset()), new ArrayList<ReportRow>());
+        assertTrue(out.contains("Host totals not reset\n"));
+        assertFalse(out.contains("PROCESSOR TOTALS"));
+    }
+
+    @Test
+    public void closedBatchProcessorTotalsBlock() {
+        castech.emvtxn.atm.BatchClose.HostTotals h =
+                new castech.emvtxn.atm.BatchClose.HostTotals(3, 2, 1, 0, 6, 6000L, 0L, 900L);
+        String out = DetailReport.render(closedHeader(castech.emvtxn.atm.BatchClose.automatic(h)), new ArrayList<ReportRow>());
+        assertTrue(out.contains("PROCESSOR TOTALS"));
+        assertTrue(lineStartingWith(out, "Withdrawals").length() > 0);
+        String sur = lineStartingWith(out, " Surcharges");
+        assertTrue(sur, sur.endsWith("$9.00"));
+        for (String l : lines(out)) assertTrue(l, l.length() <= DetailReport.WIDTH);
+    }
+
+    @Test
+    public void manualClosedBatchHasNoAutoMark() {
+        String out = DetailReport.render(closedHeader(castech.emvtxn.atm.BatchClose.manual()), new ArrayList<ReportRow>());
+        assertFalse(lineStartingWith(out, "Closed ").contains("Auto"));
+    }
+
+    @Test
+    public void openBatchHeaderUnchanged() {
+        String out = DetailReport.render(header(), new ArrayList<ReportRow>());
+        assertFalse(out.contains("Closed "));
+        assertFalse(out.contains("PROCESSOR TOTALS"));
+        assertTrue(lineStartingWith(out, "TID ").contains("Opened"));
+    }
+
     private static String lineStartingWith(String out, String prefix) {
         for (String l : lines(out)) if (l.startsWith(prefix)) return l;
         throw new AssertionError("no line starting with \"" + prefix + "\" in:\n" + out);

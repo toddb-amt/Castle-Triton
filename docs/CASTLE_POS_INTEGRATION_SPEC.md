@@ -173,6 +173,40 @@ Registration error codes:
 | `invalid_response`       | Logged. Terminal reconnects with backoff.                   |
 | `timeout`                | Logged. Terminal reconnects with backoff.                   |
 
+### 4.4 A drop during a transaction (6.2.24+, with the proxy's reconnect grace)
+
+- The proxy keeps a register's request open for 15 s after the terminal's socket drops and matches a
+  response for that `flow_id` arriving on the next connection of the same TSN (proxy release 2026-11).
+  Past the grace the register gets `503 terminal_disconnected_during_tx`; the proxy still records the
+  late result on its transaction row.
+- A final `sale` / `balance_inquiry` response the terminal cannot send (socket down) is held and sent
+  again after each successful connect, unchanged apart from a fresh `timestamp` and two top-level
+  fields:
+
+  ```json
+  { "type": "response", "flow_id": "<the request's flow_id>", "timestamp": "...",
+    "redelivery": true, "original_timestamp": "<when the result was first produced>",
+    "resource": { ...same as the first send... } }
+  ```
+
+  At most 3 sends, none after 10 minutes. An `event_ack` with the same `flow_id` stops it early. A
+  duplicate is a no-op on the proxy side.
+- Since the proxy release of 2026-11-03 12:19 UTC (Rev 35) the proxy acks every final `sale` /
+  `balance_inquiry` response it accepts with `{"type": "event_ack", "flow_id": "<same>"}` on the socket
+  that carried it: a response that answers a waiting register call, a redelivery that records a late
+  result (the ack follows the database write, so it can lag a moment), and a duplicate for a flow that is
+  already final. A response for an unknown flow, or another terminal's flow, is never acked. The terminal
+  clears the held or watched result on the ack (and the clerk notice for it); without an ack it falls back
+  to the limits above.
+- From 6.2.25 a response that did go out is also re-sent this way if the socket drops within 60 s
+  after it (or the app restarts in that time): a socket cut silently by the network accepts the send
+  and loses it. So the proxy can see the same final response twice, the second one marked
+  `"redelivery": true`.
+- A deliberate close by the terminal is code 1000 with a reason: `terminal app closing`,
+  `terminal host settings changed, reconnecting`, `terminal POS settings changed, reconnecting`,
+  `client stopped`; `ack closing` answers a close from the proxy, `superseded` closes a socket the
+  terminal replaced.
+
 ## 5. Commands (proxy → terminal request, terminal → proxy response)
 
 ### 5.1 Supported commands
@@ -450,8 +484,8 @@ Sent in the `error.code` field. Stable identifiers — never localized; pair wit
 |-----------------------|------------------------------------------------------------------|
 | `not_supported`       | Command exists in the protocol but this terminal doesn't implement it |
 | `terminal_busy`       | Another transaction is in progress                               |
-| `host_unreachable`    | Cannot reach the card processor (TLS, timeout, conn refused)     |
-| `key_not_loaded`      | No working PIN encryption key — operator must initialize keys    |
+| `host_unreachable`    | Cannot reach the card processor (TLS, timeout, conn refused). Also sent, message "transaction in progress", while the terminal's automatic batch close (6.2.27, `auto_batch_time`) holds the processor connection: retry in a minute |
+| `key_not_loaded`      | No working PIN key yet, or a key download is running. From 6.2.26 the terminal starts the download itself; retry in a few minutes (one key download can take 1 to 2 minutes on a busy host) |
 | `timeout`             | Operation exceeded its time budget                               |
 | `card_read_failed`    | Card insertion/swipe/tap failed                                  |
 | `pin_entry_failed`    | PIN pad collection failed                                        |
@@ -516,7 +550,7 @@ an unknown outcome, exactly like a caller-side timeout — query before retrying
   go through normal versioning (semver) and the path prefix bumps:
   `/castle/v2/...`.
 - Adding new optional response fields is non-breaking. Added so far: `surcharge`/`total_cents` on the
-  approved sale (6.2.8), `tip_cents`/`cash_back_cents` (6.2.14, 2026-10-08).
+  approved sale (6.2.8), `tip_cents`/`cash_back_cents` (6.2.14, 2026-10-08). Top-level `redelivery`/`original_timestamp` on a redelivered response (6.2.24); also after a drop within 60 s of sending (6.2.25).
 - Adding new commands is non-breaking (terminals can return `not_supported`).
 - Renaming/removing fields, changing field types, or removing commands
   is breaking — bump the version path.

@@ -69,6 +69,8 @@ public final class PosConnectionClient {
     private ScheduledFuture<?> reconnectTask;
     private ScheduledFuture<?> supervisorTask;
     private int reconnectAttempt = 0;
+    /** POS-18 (6.2.24): opens and drops as this terminal saw them (package-private for tests). */
+    PosLinkStats linkStats = PosLinkStats.get();
 
     // ---- Stall supervisor -------------------------------------------------------
     // Defect 5 (2026-09-01): after a proxy restart the client went COMPLETELY
@@ -188,11 +190,23 @@ public final class PosConnectionClient {
      * Safe to call multiple times.
      */
     public void stop() {
+        stop("client stopped");
+    }
+
+    /**
+     * Stop with a reason the proxy logs with the close (code 1000; the proxy keeps the first 120
+     * characters). The proxy asked for it in 2026-11 so a deliberate close by the terminal is told
+     * apart from a drop on the path without pulling unit logs.
+     */
+    public void stop(String reason) {
         state.set(State.STOPPED);
         cancelScheduledTasks();
         WebSocket s = socket.getAndSet(null);
         if (s != null) {
-            try { s.close(1000, "client stopped"); } catch (Exception ignored) {}
+            // RFC 6455 caps a close reason at 123 bytes; OkHttp throws past that
+            String r = reason == null || reason.isEmpty() ? "client stopped" : reason;
+            if (r.length() > 120) r = r.substring(0, 120);
+            try { s.close(1000, r); } catch (Exception ignored) {}
         }
         synchronized (scheduleLock) {
             if (scheduler != null) {
@@ -211,14 +225,34 @@ public final class PosConnectionClient {
      * by OkHttp; false if not currently connected.
      */
     public boolean sendEnvelope(PosEnvelope env) {
-        WebSocket s = socket.get();
-        if (s == null || state.get() != State.CONNECTED) return false;
         try {
-            return s.send(PosEnvelopeCodec.encode(env));
+            return sendText(PosEnvelopeCodec.encode(env));
         } catch (Exception e) {
             Log.w(TAG, "sendEnvelope failed: " + e.getMessage());
             return false;
         }
+    }
+
+    /** An already-encoded envelope (the redelivery outbox, POS-19). False if not connected. */
+    public boolean sendText(String encoded) {
+        WebSocket s = socket.get();
+        if (s == null || state.get() != State.CONNECTED) return false;
+        try {
+            return s.send(encoded);
+        } catch (Exception e) {
+            Log.w(TAG, "sendText failed: " + e.getMessage());
+            return false;
+        }
+    }
+
+    /** POS-17: the current connection epoch (changes on every reconnect). */
+    public int connectionEpoch() {
+        return linkStats.epoch();
+    }
+
+    /** POS-17: how long ago this terminal saw its last drop ({@link Long#MAX_VALUE} when none). */
+    public long millisSinceLastDrop() {
+        return linkStats.millisSinceLastDrop(System.currentTimeMillis());
     }
 
     // ---- Internal connect/reconnect -------------------------------------------
@@ -418,7 +452,8 @@ public final class PosConnectionClient {
             // A retry still queued from before this attempt succeeded would open a
             // second socket beside this one.
             cancelReconnect();
-            Log.d(TAG, "Connection socket open");
+            linkStats.onOpened(System.currentTimeMillis());
+            Log.d(TAG, "Connection socket open (connection " + linkStats.epoch() + ")");
             reconnectAttempt = 0;
             staleDeadlineMs = Long.MAX_VALUE;  // CONNECTED has no progress deadline
             scheduleHeartbeat();
@@ -442,6 +477,8 @@ public final class PosConnectionClient {
 
         @Override
         public void onClosing(WebSocket webSocket, int code, String reason) {
+            // POS-18: the proxy (or something on the path) started the close; say which code it sent
+            Log.w(TAG, "Connection socket closing by the far end: code=" + code + " reason=" + reason);
             try { webSocket.close(1000, "ack closing"); } catch (Exception ignored) {}
         }
 
@@ -457,13 +494,14 @@ public final class PosConnectionClient {
             }
             cancelHeartbeat();
             if (state.get() == State.STOPPED) return;
+            linkStats.onDropped(System.currentTimeMillis(), PosLinkStats.closedReason(code, reason));
             listener.onDisconnected("closed code=" + code + " reason=" + reason);
             scheduleReconnect();
         }
 
         @Override
         public void onFailure(WebSocket webSocket, Throwable t, Response response) {
-            Log.w(TAG, "Connection socket failure: " + t.getMessage());
+            Log.w(TAG, "Connection socket failure: " + t);
             if (!socket.compareAndSet(webSocket, null)) {
                 // Superseded/cancelled socket (e.g. the supervisor's or openSocket()'s
                 // cancel() delivering Canceled) — see onClosed.
@@ -482,7 +520,10 @@ public final class PosConnectionClient {
                 Log.w(TAG, "Upgrade rejected (HTTP " + response.code() + ") — clearing JWT to force re-registration");
                 config.clearJwt();
             }
-            listener.onDisconnected("failure: " + (t.getMessage() == null ? "(no message)" : t.getMessage()));
+            String why = "failure: " + (t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage());
+            linkStats.onDropped(System.currentTimeMillis(),
+                    PosLinkStats.failureReason(t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage()));
+            listener.onDisconnected(why);
             scheduleReconnect();
         }
 

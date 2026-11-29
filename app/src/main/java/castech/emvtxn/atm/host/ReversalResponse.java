@@ -10,7 +10,8 @@ package castech.emvtxn.atm.host;
  *   Field 1:  Terminal ID
  *   Field 2:  Transaction Code (86)
  *   Field 3:  Sequence Number (echo of request)
- *   Field 4:  Response Code (00 = accepted)
+ *   Field 4:  Response Code. BLANK or 00 = accepted (REV-08: the EFX switch acknowledges a
+ *             reversal by echoing it with a blank code; it has never sent 00)
  *   Field 5:  (Reserved - empty)
  */
 public class ReversalResponse {
@@ -19,6 +20,8 @@ public class ReversalResponse {
     private String terminalId;      // Field 1
     private int sequenceNumber;     // Field 3
     private String responseCode;    // Field 4
+    private String rawSequenceField; // Field 3 exactly as received
+    private int fieldCount;
 
     /**
      * Creates a new empty ReversalResponse.
@@ -58,6 +61,22 @@ public class ReversalResponse {
         this.sequenceNumber = sequenceNumber;
     }
 
+    public String getRawSequenceField() {
+        return rawSequenceField;
+    }
+
+    public void setRawSequenceField(String rawSequenceField) {
+        this.rawSequenceField = rawSequenceField;
+    }
+
+    public int getFieldCount() {
+        return fieldCount;
+    }
+
+    public void setFieldCount(int fieldCount) {
+        this.fieldCount = fieldCount;
+    }
+
     public String getResponseCode() {
         return responseCode;
     }
@@ -71,10 +90,34 @@ public class ReversalResponse {
     // =========================================================================
 
     /**
-     * Checks if the reversal was accepted.
+     * True when the host accepted the reversal: F4 blank or "00" (REV-08). Any other
+     * non-blank F4 is a rejection.
      */
     public boolean isAccepted() {
-        return HyosungProtocol.RESP_APPROVED.equals(responseCode);
+        return responseCode == null || responseCode.isEmpty()
+                || HyosungProtocol.RESP_APPROVED.equals(responseCode);
+    }
+
+    /**
+     * {@link #isAccepted()} AND the echoed F3, when it is present and all digits, names the
+     * reversal we sent. A blank or non-numeric F3 is not used for matching.
+     */
+    public boolean isAcceptedFor(int originalSequence) {
+        if (!isAccepted()) return false;
+        String f3 = rawSequenceField;
+        if (f3 == null || f3.isEmpty() || !f3.matches("[0-9]+")) return true;
+        // A host that echoes our 26-digit retrieval reference (MMddyyyyHHmmss + 12-digit
+        // sequence) is matched on its last 12 digits (review I1).
+        String digits = f3.length() > 12 ? f3.substring(f3.length() - 12) : f3;
+        return Long.parseLong(digits) == originalSequence;
+    }
+
+    /** Reply fields for the log (REV-07). Reversal replies carry no card data. */
+    public String describeReply() {
+        return "fields=" + fieldCount
+                + " F2=\"" + HyosungProtocol.MSG_TYPE_REVERSAL + "\""
+                + " F3=\"" + (rawSequenceField == null ? "" : rawSequenceField) + "\""
+                + " F4=\"" + (responseCode == null ? "" : responseCode) + "\"";
     }
 
     /**
@@ -89,6 +132,7 @@ public class ReversalResponse {
         return "ReversalResponse{" +
                "terminalId='" + terminalId + '\'' +
                ", seq=" + sequenceNumber +
+               ", F3='" + rawSequenceField + '\'' +
                ", responseCode='" + responseCode + '\'' +
                ", accepted=" + isAccepted() +
                '}';

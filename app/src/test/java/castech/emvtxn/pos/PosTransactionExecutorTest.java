@@ -207,6 +207,31 @@ public class PosTransactionExecutorTest {
         assertEquals(PosWire.ERR_KEY_NOT_LOADED, resp.getError().getString(PosEnvelope.F_ERROR_CODE));
     }
 
+    /** KEY-01: a sale refused for the key starts a key download, so the retry can work. */
+    @Test
+    public void saleRefusedForTheKeyAsksForAKeyDownload() throws Exception {
+        gateway.ready = false;
+        gateway.notReadyReason = PosReadiness.REASON_NO_KEY;
+        PosEnvelope req = saleRequest(5000, 0, "checking");
+        exec.onSale(req.getFlowId(), req.getResource());
+
+        assertEquals(1, gateway.keyDownloadRequests);
+        assertEquals(0, gateway.saleCalls.size());
+        String msg = sender.sent.get(0).getError().getString(PosEnvelope.F_ERROR_MESSAGE);
+        assertTrue(msg, msg.startsWith(PosReadiness.REASON_NO_KEY));
+        assertTrue(msg, msg.contains("retry"));
+    }
+
+    @Test
+    public void saleRefusedForAnotherReasonDoesNotAskForAKeyDownload() throws Exception {
+        gateway.ready = false;
+        gateway.notReadyReason = "Host not connected";
+        PosEnvelope req = saleRequest(5000, 0, "checking");
+        exec.onSale(req.getFlowId(), req.getResource());
+
+        assertEquals(0, gateway.keyDownloadRequests);
+    }
+
     // ---- balance inquiry ------------------------------------------------------
 
     @Test
@@ -340,6 +365,8 @@ public class PosTransactionExecutorTest {
         @Override public boolean isReady() { return ready; }
         @Override public String getNotReadyReason() { return notReadyReason; }
         @Override public int getPendingReversalCount() { return pendingReversalCount; }
+        int keyDownloadRequests = 0;
+        @Override public void requestKeyDownload() { keyDownloadRequests++; }
 
         @Override public void startSale(long amount, long surcharge, String acct, TransactionCallback cb) {
             saleCalls.add(new SaleInvocation(amount, surcharge, acct));

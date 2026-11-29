@@ -39,9 +39,8 @@ public class Fragment_page_amount_selection extends Fragment {
 
     private View view;
 
-    private final CentsEntry entry = new CentsEntry();
-    /** True while the field holds a preset untouched: charged exactly, never rounded (C1). */
-    private boolean fromPreset = false;
+    /** The typed amount and its preset flag (C1); started fresh on every showing (AMT-05). */
+    private final AmountEntrySession entry = new AmountEntrySession();
 
     @Nullable
     @Override
@@ -50,6 +49,7 @@ public class Fragment_page_amount_selection extends Fragment {
             view = inflater.inflate(R.layout.fragment_page_amount_selection, container, false);
             initializeComponents();
             setupButtonListeners();
+            entry.onShown();   // AMT-05: a rebuilt view never shows the last customer's amount
             render();
             return view;
         } catch (Exception e) {
@@ -150,27 +150,21 @@ public class Fragment_page_amount_selection extends Fragment {
     }
 
     private void onDigit(int d) {
-        if (entry.digit(d)) {
-            fromPreset = false;
-            render();
-        }
+        if (entry.digit(d)) render();
     }
 
     private void onBackspace() {
         entry.backspace();
-        fromPreset = false;
         render();
     }
 
     private void onClear() {
         entry.clear();
-        fromPreset = false;
         render();
     }
 
     private void onPreset(long cents) {
-        entry.set(cents);
-        fromPreset = true;
+        entry.preset(cents);
         render();
     }
 
@@ -179,7 +173,7 @@ public class Fragment_page_amount_selection extends Fragment {
         if (txvEnteredAmount == null) return;
         txvEnteredAmount.setText(entry.text());
         String preview = EntryPreview.text(entry.cents(), Money.toCents(GlobalPara.atmMinAmount),
-                GlobalPara.atmTipsEnabled, fromPreset,
+                GlobalPara.atmTipsEnabled, entry.fromPreset(),
                 GlobalPara.atmUseFlatFee, GlobalPara.atmFlatFeeAmount, GlobalPara.atmPercentageFee);
         if (txvEntryPreview != null) txvEntryPreview.setText(preview == null ? "" : preview);
         if (btnContinue != null) btnContinue.setEnabled(!entry.isEmpty());
@@ -197,7 +191,7 @@ public class Fragment_page_amount_selection extends Fragment {
         // journal, the portal and the TNDR-01 block.
         AmountBreakdown amounts;
         try {
-            amounts = AmountBreakdown.of(saleCents, 0L, minCents, !fromPreset,
+            amounts = AmountBreakdown.of(saleCents, 0L, minCents, !entry.fromPreset(),
                     GlobalPara.atmUseFlatFee, GlobalPara.atmFlatFeeAmount, GlobalPara.atmPercentageFee);
         } catch (IllegalArgumentException bad) {
             // Fee configuration that cannot be charged (review I4). Never crash the kiosk.
@@ -217,14 +211,14 @@ public class Fragment_page_amount_selection extends Fragment {
         }
 
         GlobalPara.applyAmounts(amounts);
-        android.util.Log.d(TAG, "Continue: " + amounts + (fromPreset ? " (preset)" : " (typed)")
+        android.util.Log.d(TAG, "Continue: " + amounts + (entry.fromPreset() ? " (preset)" : " (typed)")
                 + ", balanceInquiry=" + GlobalPara.atmBalanceInquiryMode);
 
         // The tip screen when it applies (TIP-01, 6.2.14), else the transaction page
         GlobalPara.atmAccountType = GlobalPara.ATM_ACCOUNT_CHECKING;
         if (mainActivity != null) {
             boolean tip = TipQuote.offer(GlobalPara.atmTipsEnabled, false, amounts, GlobalPara.atmTipPresets,
-                    minCents, maxCents, GlobalPara.atmUseFlatFee, GlobalPara.atmFlatFeeAmount, GlobalPara.atmPercentageFee);
+                    GlobalPara.atmTipRounding, minCents, maxCents, GlobalPara.atmUseFlatFee, GlobalPara.atmFlatFeeAmount, GlobalPara.atmPercentageFee);
             mainActivity.navigateToPage(tip ? GlobalDef.d_PAGE_TIP : GlobalDef.d_PAGE_TRANSACTION);
         } else {
             android.util.Log.e(TAG, "mainActivity is null!");
@@ -263,9 +257,19 @@ public class Fragment_page_amount_selection extends Fragment {
     }
 
     private void resetSelection() {
-        entry.clear();
-        fromPreset = false;
+        entry.onShown();
         render();
+    }
+
+    /**
+     * AMT-05 (6.2.23): MainActivity.navigateToPage calls this on every showing. The pager keeps this
+     * fragment while it tears down the view, and {@link #setUserVisibleHint} runs before the fragment
+     * is re-attached (isAdded() false), so that reset was skipped and the last amount came back.
+     */
+    public void onShown() {
+        resetSelection();
+        GlobalPara.atmBalanceInquiryMode = false;
+        android.util.Log.d(TAG, "onShown: amount cleared");
     }
 
     @Override

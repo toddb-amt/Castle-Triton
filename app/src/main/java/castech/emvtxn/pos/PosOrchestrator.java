@@ -41,6 +41,7 @@ public final class PosOrchestrator {
     private PosCommandDispatcher dispatcher;
     private PosTransactionExecutor executor;
     private PosTerminalGateway gateway;
+    private PosResultOutbox outbox;
 
     private volatile String currentState = "stopped";
 
@@ -76,6 +77,7 @@ public final class PosOrchestrator {
                 + " tsn=" + terminalSerial);
 
         gateway = new AtmHostServiceGateway(hostService, uiBridge);
+        outbox = new PosResultOutbox(new FileStore(new java.io.File(context.getFilesDir(), OUTBOX_FILE)));
 
         // ConnectionListener forwards inbound envelopes to the dispatcher
         // and tracks state for UI display.
@@ -83,12 +85,36 @@ public final class PosOrchestrator {
             @Override public void onConnected() {
                 Log.d(TAG, "POS connected");
                 currentState = "connected";
+                // POS-19: a final result the register did not get goes out again on the new connection
+                // (the proxy does not ack responses; duplicates are a no-op there, so once per reconnect)
+                PosConnectionClient c = connectionClient;
+                PosResultOutbox box = outbox;
+                if (c == null || box == null) return;
+                String flow = box.heldFlowId();
+                boolean first = box.heldSends() == 0;
+                if (box.redeliver(c::sendText, System.currentTimeMillis()) && first) {
+                    // inside the proxy's grace the register's call was still waiting: it has the result now;
+                    // past it, a result counted as delivered may not have arrived (POS-20): warn the clerk.
+                    // Only the first re-send decides; later ones land after later drops and say nothing.
+                    PosRegisterDelivery.afterRedelivery(flow, c.millisSinceLastDrop());
+                }
             }
             @Override public void onDisconnected(String reason) {
                 Log.d(TAG, "POS disconnected: " + reason);
                 currentState = "reconnecting";
+                // POS-20: a result that went out just before this drop may have gone into a dead socket
+                PosResultOutbox box = outbox;
+                if (box != null) box.onDropped(System.currentTimeMillis());
             }
             @Override public void onEnvelope(PosEnvelope env) {
+                if (env != null && env.isEventAck()) {
+                    // POS-19: the proxy has the redelivered result; the clerk's notice can go
+                    PosResultOutbox box = outbox;
+                    if (box != null && box.onAck(env.getFlowId())) {
+                        PosRegisterDelivery.update(env.getFlowId(), PosRegisterDelivery.Status.ACKNOWLEDGED);
+                    }
+                    return;
+                }
                 if (dispatcher != null) dispatcher.dispatch(env);
             }
             @Override public void onTerminalError(String message) {
@@ -107,7 +133,24 @@ public final class PosOrchestrator {
             return connectionClient.sendEnvelope(env);
         };
 
-        executor = new PosTransactionExecutor(gateway, sender);
+        final PosResultOutbox box = outbox;
+        PosTransactionExecutor.Delivery delivery = new PosTransactionExecutor.Delivery() {
+            @Override public int connectionEpoch() {
+                PosConnectionClient c = connectionClient;
+                return c == null ? 0 : c.connectionEpoch();
+            }
+            @Override public long millisSinceLastDrop() {
+                PosConnectionClient c = connectionClient;
+                return c == null ? Long.MAX_VALUE : c.millisSinceLastDrop();
+            }
+            @Override public void hold(PosEnvelope env) {
+                box.hold(env, System.currentTimeMillis());
+            }
+            @Override public void watch(PosEnvelope env) {
+                box.watch(env, System.currentTimeMillis());
+            }
+        };
+        executor = new PosTransactionExecutor(gateway, sender, delivery);
 
         PosCommandDispatcher.InfoProvider infoProvider = new PosCommandDispatcher.InfoProvider() {
             @Override public JSONObject buildInfoResponse() {
@@ -136,15 +179,67 @@ public final class PosOrchestrator {
     }
 
     public void stop() {
-        Log.d(TAG, "Stopping POS stack");
+        stop("client stopped");
+    }
+
+    /** Stop, telling the proxy why in the close frame (e.g. "app closing", "POS settings changed"). */
+    public void stop(String reason) {
+        Log.d(TAG, "Stopping POS stack: " + reason);
         if (connectionClient != null) {
-            connectionClient.stop();
+            connectionClient.stop(reason);
             connectionClient = null;
         }
         dispatcher = null;
         executor = null;
         gateway = null;
+        outbox = null;   // the file stays; the next start restores it
         currentState = "stopped";
+    }
+
+    /** POS-19: the held undelivered result, kept in the app's files directory. */
+    static final String OUTBOX_FILE = "pos-undelivered-result.json";
+
+    /** {@link PosResultOutbox.Store} on one small file, written through a temp file and a rename. */
+    static final class FileStore implements PosResultOutbox.Store {
+        private final java.io.File file;
+
+        FileStore(java.io.File file) { this.file = file; }
+
+        @Override public String load() {
+            if (!file.exists()) return null;
+            try {
+                byte[] b = new byte[(int) file.length()];
+                try (java.io.FileInputStream in = new java.io.FileInputStream(file)) {
+                    int off = 0;
+                    while (off < b.length) {
+                        int n = in.read(b, off, b.length - off);
+                        if (n < 0) break;
+                        off += n;
+                    }
+                }
+                return new String(b, java.nio.charset.StandardCharsets.UTF_8);
+            } catch (java.io.IOException e) {
+                Log.w(TAG, "outbox read failed: " + e.getMessage());
+                return null;
+            }
+        }
+
+        @Override public void save(String json) {
+            if (json == null) {
+                if (file.exists() && !file.delete()) Log.w(TAG, "outbox delete failed");
+                return;
+            }
+            java.io.File tmp = new java.io.File(file.getPath() + ".tmp");
+            try {
+                try (java.io.FileOutputStream out = new java.io.FileOutputStream(tmp)) {
+                    out.write(json.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    out.getFD().sync();
+                }
+                if (!tmp.renameTo(file)) Log.w(TAG, "outbox rename failed");
+            } catch (java.io.IOException e) {
+                Log.w(TAG, "outbox write failed: " + e.getMessage());
+            }
+        }
     }
 
     /** Current high-level state for UI display. */

@@ -156,7 +156,8 @@ public class AtmHostService {
             }
 
             // Initialize transaction manager
-            transactionManager = new AtmTransactionManager(config, keyManager, SequenceCounter.persistent(context));   // SEQ-01
+            transactionManager = new AtmTransactionManager(config, keyManager, SequenceCounter.persistent(context),
+                    LastSentSequence.persistent(context));   // SEQ-01 + REV-04 last sent 85
             transactionManager.setTransactionListener(new InternalTransactionListener());
             transactionManager.setReversalManager(reversalManager);
 
@@ -166,13 +167,17 @@ public class AtmHostService {
 
             initialized = true;
             Log.d(TAG, "ATM Host Service initialized successfully");
+            startKeyWatch();
 
             // Task #10: load operator-overridable reversal config from SharedPreferences
             loadReversalConfigFromPrefs();
 
-            // Task #8: auto-start periodic Type 89 health check if enabled
+            // HC-01 (6.2.29): no periodic Type 89. The EFX mux has no Type 89 handler: it threw
+            // on every one and closed the socket without a reply (about 240 a day per terminal),
+            // and nothing on the terminal used the result. Real ATMs on that mux send H0, and our
+            // Type 85 already carries the status block in field 12. The flag still starts the
+            // background reversal retry schedule.
             if (processorConfig.isHealthCheckEnabled()) {
-                startPeriodicHealthCheck();
                 startReversalRetrySchedule();
             }
 
@@ -299,7 +304,271 @@ public class AtmHostService {
      * threads onto an already-running download.
      */
     public boolean isKeyDownloadInProgress() {
-        return keyDownloadInProgress;
+        // Also counts a re-key the transaction manager runs by itself (RC-76, Field 11,
+        // openSession), which never set this service's flag (KEY-03).
+        return keyDownloadInProgress || AtmTransactionManager.isKeyDownloadRunning();
+    }
+
+    /** BATCH-01: an automatic batch close holds the host connection (walk-up and register wait). */
+    public boolean isBatchCloseInProgress() {
+        return AtmTransactionManager.isBatchCloseRunning();
+    }
+
+    /**
+     * KEY-01: a register request refused for the key starts the download here, the way
+     * the walk-up readiness gate does; before, nothing fetched a key for a terminal that
+     * only the register used. Never blocks; a loaded key or a running download is a no-op.
+     */
+    public void requestKeyDownloadIfMissing() {
+        if (!initialized || castech.emvtxn.GlobalPara.atmDukptEnabled) return;
+        if (hasWorkingKeys()
+                || !KeyRenewalPolicy.mayStartDownload(isKeyDownloadInProgress(), isBatchCloseInProgress())) return;
+        Log.w(TAG, "Register request refused for the key — starting a key download");
+        performStartupKeyRenewal(null);
+    }
+
+    // ---- KEY-02: renew the working key before it expires, while idle ----------
+
+    private ScheduledExecutorService keyWatchScheduler;
+    private volatile long keyWatchLastAttemptMs;
+
+    /** A customer, a host transaction or a reversal drain is using the terminal or the host connection. */
+    private boolean terminalBusy(AtmTransactionManager tm) {
+        return tm.isTransactionInProgress()
+                || castech.emvtxn.GlobalPara.atmTransactionInProgress
+                || !castech.emvtxn.GlobalPara.terminalAtRestingPage
+                || processingReversals;
+    }
+
+    private boolean keyWatchBusy(AtmTransactionManager tm) {
+        return terminalBusy(tm) || AtmTransactionManager.isBatchCloseRunning();
+    }
+
+    private synchronized void startKeyWatch() {
+        if (keyWatchScheduler != null) return;
+        keyWatchScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "KeyWatch");
+            t.setDaemon(true);
+            return t;
+        });
+        // BATCH-01: the automatic batch close rides on the same idle check; each tick catches its own errors
+        keyWatchScheduler.scheduleWithFixedDelay(() -> { keyWatchTick(); autoBatchTick(); },
+                KeyRenewalPolicy.CHECK_INTERVAL_MS, KeyRenewalPolicy.CHECK_INTERVAL_MS,
+                TimeUnit.MILLISECONDS);
+    }
+
+    private synchronized void stopKeyWatch() {
+        if (keyWatchScheduler != null) {
+            keyWatchScheduler.shutdownNow();
+            keyWatchScheduler = null;
+        }
+    }
+
+    /**
+     * Renews the key in the last {@link KeyRenewalPolicy#RENEW_BEFORE_EXPIRY_MS} of its
+     * 4-hour life so neither a walk-up nor a register sale runs on an old key. Must never
+     * throw: a scheduled task that throws is cancelled for good.
+     */
+    private void keyWatchTick() {
+        try {
+            if (!initialized || castech.emvtxn.GlobalPara.atmDukptEnabled) return;
+            CastleKeyManager km = keyManager;
+            AtmTransactionManager tm = transactionManager;
+            if (km == null || tm == null) return;
+            long remainingMs = km.getKeyExpiryMinutes() * 60_000L;  // -1 min once expired
+            long now = System.currentTimeMillis();
+            if (!KeyRenewalPolicy.shouldRenew(now, km.isWorkingKeyLoaded(), remainingMs,
+                    keyWatchBusy(tm), isKeyDownloadInProgress(), keyWatchLastAttemptMs)) {
+                return;
+            }
+            // Claim, then check again: a drain or a customer that started after the first
+            // check either sees the claim or is seen here.
+            AtmTransactionManager.claimKeyDownload();
+            try {
+                if (keyWatchBusy(tm)) return;
+                keyWatchLastAttemptMs = now;
+                Log.d(TAG, "Key watch: " + km.getKeyStatus() + " — renewing while idle");
+                tm.renewKeyInBackground("key watch, before expiry");
+            } finally {
+                AtmTransactionManager.releaseKeyDownloadClaim();
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "Key watch tick failed: " + t.getMessage());
+        }
+    }
+
+    // ---- BATCH-01 (6.2.27): close the batch by itself at the CasHUB auto_batch_time ----
+
+    private static final String AUTO_BATCH_PREFS = "auto_batch";
+    private static final String PREF_LAST_DEALT_DAY = "last_dealt_day";
+    private static final String PREF_LAST_RESULT = "last_result";
+    private static final String PREF_ARMED_FOR = "armed_for";
+
+    /** Prints the automatic close report; true when it came out. Set by MainActivity, which owns the printer. */
+    public interface SlipPrinter {
+        boolean print(String text);
+    }
+
+    private volatile SlipPrinter slipPrinter;
+    private volatile int autoBatchPendingDay;
+    private volatile int autoBatchTries;
+    private volatile long autoBatchLastTryMs;
+    private volatile boolean autoBatchInFlight;
+
+    public void setSlipPrinter(SlipPrinter p) {
+        slipPrinter = p;
+    }
+
+    /** The Admin card's lines: the setting, then the last automatic close when there was one. */
+    public static String autoBatchStatusLine(Context ctx) {
+        castech.emvtxn.AutoBatchTime t = castech.emvtxn.GlobalPara.atmAutoBatchTime;
+        StringBuilder b = new StringBuilder("Auto batch close: ").append(t.describe());
+        if (t.isOn() && !castech.emvtxn.atm.AutoBatchPolicy.zoneReady(java.util.TimeZone.getDefault())) {
+            b.append(", waiting for time zone");
+        }
+        castech.emvtxn.atm.AutoBatchResult last = ctx == null ? null : castech.emvtxn.atm.AutoBatchResult.fromPref(
+                ctx.getSharedPreferences(AUTO_BATCH_PREFS, Context.MODE_PRIVATE).getString(PREF_LAST_RESULT, null));
+        if (last != null) b.append("\nLast: ").append(last.describe());
+        return b.toString();
+    }
+
+    /** Busy for the automatic close: everything the key watch waits for, plus a key download or an armed register slot. */
+    private boolean autoBatchBusy(AtmTransactionManager tm) {
+        return terminalBusy(tm) || isKeyDownloadInProgress() || castech.emvtxn.pos.PosTransactionObserver.isArmed();
+    }
+
+    /**
+     * Once a minute: when the scheduled close is due (AutoBatchPolicy) and the terminal is free,
+     * claim the host connection, re-check, and send Type 87 with reset; the reply closes the batch
+     * and prints the report. Must never throw: it shares the key watch's scheduler.
+     */
+    private void autoBatchTick() {
+        try {
+            if (!initialized || autoBatchInFlight) return;
+            castech.emvtxn.AutoBatchTime time = castech.emvtxn.GlobalPara.atmAutoBatchTime;
+            AtmTransactionManager tm = transactionManager;
+            if (time == null || !time.isOn() || tm == null) return;
+            SharedPreferences prefs = context.getSharedPreferences(AUTO_BATCH_PREFS, Context.MODE_PRIVATE);
+            long now = System.currentTimeMillis();
+            java.util.TimeZone zone = java.util.TimeZone.getDefault();
+            // Review I1: on first sight of this time and zone, the close that already passed counts as
+            // dealt with (no mid-day close when the key is first pushed, re-enabled or moved).
+            String armKey = castech.emvtxn.atm.AutoBatchPolicy.armKey(time, zone);
+            if (castech.emvtxn.atm.AutoBatchPolicy.zoneReady(zone) && !armKey.equals(prefs.getString(PREF_ARMED_FOR, null))) {
+                int armed = Math.max(prefs.getInt(PREF_LAST_DEALT_DAY, 0),
+                        castech.emvtxn.atm.AutoBatchPolicy.armDay(now, zone, time));
+                prefs.edit().putInt(PREF_LAST_DEALT_DAY, armed).putString(PREF_ARMED_FOR, armKey).commit();
+                Log.d(TAG, "Auto batch close armed for " + armKey + " (first close after " + armed + ")");
+                return;
+            }
+            final int day = castech.emvtxn.atm.AutoBatchPolicy.dueCloseDay(now, zone,
+                    time, prefs.getInt(PREF_LAST_DEALT_DAY, 0));
+            if (day == 0) return;
+            if (day != autoBatchPendingDay) {
+                autoBatchPendingDay = day;
+                autoBatchTries = 0;
+                autoBatchLastTryMs = 0;
+            }
+            if (!castech.emvtxn.atm.AutoBatchPolicy.mayTryNow(now, autoBatchTries, autoBatchLastTryMs)) return;
+            if (autoBatchBusy(tm)) return;
+            // Claim, then check again: a customer, drain or download that started after the first
+            // check either sees the claim or is seen here.
+            AtmTransactionManager.claimBatchClose();
+            boolean handedOff = false;
+            try {
+                if (autoBatchBusy(tm)) return;
+                castech.emvtxn.atm.TransactionLogManager log =
+                        castech.emvtxn.atm.TransactionLogManager.getInstance(context);
+                int batch = log.currentBatchId();
+                if (log.countHostAnswered(batch) == 0) {
+                    Log.d(TAG, "Auto batch close " + day + ": batch " + batch + " empty, skipped");
+                    recordAutoBatch(day, new castech.emvtxn.atm.AutoBatchResult(day, 0,
+                            castech.emvtxn.atm.AutoBatchResult.Kind.SKIPPED_EMPTY, false, now));
+                    return;
+                }
+                autoBatchTries++;
+                autoBatchLastTryMs = now;
+                autoBatchInFlight = true;
+                Log.d(TAG, "Auto batch close " + day + ": batch " + batch + ", Type 87 reset (try "
+                        + autoBatchTries + " of " + castech.emvtxn.atm.AutoBatchPolicy.MAX_TRIES + ")");
+                tm.requestHostTotals(true, new AtmTransactionManager.HostTotalsCallback() {
+                    @Override
+                    public void onHostTotalsReceived(HostTotalsResponse response) {
+                        if (response != null && response.isSuccess()) {
+                            finishAutoBatch(day, castech.emvtxn.atm.BatchClose.automatic(
+                                    castech.emvtxn.atm.BatchClose.fromResponse(response)));
+                        } else {
+                            autoBatchHostFailed(day, response == null ? "no reply" : response.getErrorMessage());
+                        }
+                    }
+
+                    @Override
+                    public void onError(String error) {
+                        autoBatchHostFailed(day, error);
+                    }
+                });
+                handedOff = true;
+            } finally {
+                if (!handedOff) {
+                    autoBatchInFlight = false;
+                    AtmTransactionManager.releaseBatchClose();
+                }
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "Auto batch tick failed: " + t.getMessage());
+        }
+    }
+
+    private void autoBatchHostFailed(int day, String why) {
+        if (autoBatchTries < castech.emvtxn.atm.AutoBatchPolicy.MAX_TRIES) {
+            Log.w(TAG, "Auto batch close " + day + ": host totals failed (" + why + "), try "
+                    + autoBatchTries + " of " + castech.emvtxn.atm.AutoBatchPolicy.MAX_TRIES + "; retrying later");
+            autoBatchInFlight = false;
+            AtmTransactionManager.releaseBatchClose();
+            return;
+        }
+        Log.e(TAG, "Auto batch close " + day + ": host totals failed (" + why + ") "
+                + autoBatchTries + " times; closing locally, host totals not reset");
+        finishAutoBatch(day, castech.emvtxn.atm.BatchClose.automaticHostNotReset());
+    }
+
+    /** Local close, report, record; runs on the transaction executor, releases the claim. */
+    private void finishAutoBatch(int day, castech.emvtxn.atm.BatchClose how) {
+        try {
+            castech.emvtxn.atm.TransactionLogManager log = castech.emvtxn.atm.TransactionLogManager.getInstance(context);
+            int closing = log.currentBatchId();
+            castech.emvtxn.atm.report.DetailReport.Summary s = castech.emvtxn.atm.report.DetailReport.summarize(
+                    castech.emvtxn.atm.report.ReportRows.fromLogs(log.getTransactionsForBatch(closing)));
+            log.closeCurrentBatch(s, how);
+            long now = System.currentTimeMillis();
+            // Always printed (owner 2026-11-10), whatever receipt_printing says; a print failure keeps the close
+            boolean printed = false;
+            SlipPrinter p = slipPrinter;
+            try {
+                printed = p != null && p.print(castech.emvtxn.atm.report.BatchCloseSlip.autoClose(
+                        closing, castech.emvtxn.GlobalPara.atmTerminalId, now, how));
+            } catch (Throwable t) {
+                Log.e(TAG, "Auto batch close report not printed: " + t.getMessage());
+            }
+            recordAutoBatch(day, new castech.emvtxn.atm.AutoBatchResult(day, closing, how.hostReset
+                    ? castech.emvtxn.atm.AutoBatchResult.Kind.CLOSED
+                    : castech.emvtxn.atm.AutoBatchResult.Kind.CLOSED_HOST_NOT_RESET, printed, now));
+            Log.w(TAG, "Auto batch close " + day + ": batch " + closing + " closed"
+                    + (how.hostReset ? "" : ", host totals not reset") + (printed ? ", printed" : ", NOT printed"));
+        } catch (Throwable t) {
+            Log.e(TAG, "Auto batch close " + day + " failed locally: " + t.getMessage());
+        } finally {
+            autoBatchInFlight = false;
+            AtmTransactionManager.releaseBatchClose();
+        }
+    }
+
+    private void recordAutoBatch(int day, castech.emvtxn.atm.AutoBatchResult r) {
+        context.getSharedPreferences(AUTO_BATCH_PREFS, Context.MODE_PRIVATE).edit()
+                .putInt(PREF_LAST_DEALT_DAY, day)
+                .putString(PREF_LAST_RESULT, r.toPref())
+                .commit();
+        autoBatchPendingDay = 0;
     }
 
     /**
@@ -412,6 +681,19 @@ public class AtmHostService {
         // must not early-return, or a caller is left with no completion callback.
         synchronized (this) {
             keyDownloadInProgress = true;
+        }
+        // BATCH-01 review I2: this 88 runs outside the transaction executor, so it must not go out
+        // beside an automatic batch close's 87 (HOST-07). Flag set first, claim checked second; the
+        // close claims first and checks this flag second. The caller's retry starts it again.
+        if (AtmTransactionManager.isBatchCloseRunning()) {
+            synchronized (this) {
+                keyDownloadInProgress = false;
+            }
+            Log.d(TAG, "Startup key request deferred: automatic batch close running");
+            if (callback != null) {
+                callback.onRenewalFailed("automatic batch close running");
+            }
+            return;
         }
 
         Log.d(TAG, "Startup key request: fresh Type 88 download (no usable key)");
@@ -816,8 +1098,28 @@ public class AtmHostService {
      */
     public void sendReversal(String reason) {
         ensureInitialized();
-        transactionManager.sendReversal(reason);
+        // REV-03: a register-initiated reversal shows the centre banner (settled item 4).
+        if (transactionManager.hasReversibleTransaction() && !transactionManager.isLastTransactionStale()) {
+            registerBannerAmount = transactionManager.getLastTransactionAmountCents();
+            registerBannerTime = System.currentTimeMillis();
+            registerReversalBanner = true;
+            emitBanner(ReversalBannerPolicy.Shown.IN_PROGRESS, registerBannerAmount, registerBannerTime);
+        }
+        try {
+            transactionManager.sendReversal(reason);
+        } catch (RuntimeException e) {
+            // Review C1: the result will never arrive; do not leave the overlay up.
+            if (registerReversalBanner) {
+                registerReversalBanner = false;
+                emitBanner(ReversalBannerPolicy.Shown.HIDE, 0, 0);
+            }
+            throw e;
+        }
     }
+
+    private volatile boolean registerReversalBanner;
+    private volatile long registerBannerAmount;
+    private volatile long registerBannerTime;
 
     /**
      * Checks if a transaction is in progress.
@@ -898,31 +1200,35 @@ public class AtmHostService {
      * transactions and are managed by the active transaction handler.</p>
      */
     public boolean hasDrainablePendingReversals() {
-        return countReversals(false) > 0;
+        return countActiveReversals() > 0;
     }
 
-    /** Records a drain may attempt now: active ones, plus FAILED ones when {@code includeFailed}. */
-    private boolean hasRetryableReversals(boolean includeFailed) {
-        return countReversals(includeFailed) > 0;
-    }
-
-    /** Active records (see {@link ReversalGatePolicy#isActive}); with {@code includeFailed}, FAILED ones too. */
-    private int countReversals(boolean includeFailed) {
+    /** Records with an active status (see {@link ReversalGatePolicy#isActive}): the customer gate. */
+    private int countActiveReversals() {
         if (reversalManager == null) return 0;
         int n = 0;
         for (ReversalPersistenceManager.PendingReversal r : reversalManager.getPendingReversals()) {
-            String st = r.getStatus();
-            if (ReversalGatePolicy.isActive(st)) n++;
-            else if (includeFailed && ReversalGatePolicy.isRetryable(st)) n++;
+            if (ReversalGatePolicy.isActive(r.getStatus())) n++;
         }
         return n;
     }
 
-    private int countFailedReversals() {
+    /** Records a drain started by {@code t} may attempt (REV-05, {@link ReversalRetryPolicy#eligible}). */
+    private int countEligible(ReversalRetryPolicy.DrainTrigger t) {
         if (reversalManager == null) return 0;
         int n = 0;
         for (ReversalPersistenceManager.PendingReversal r : reversalManager.getPendingReversals()) {
-            if (ReversalPersistenceManager.PendingReversal.STATUS_FAILED.equals(r.getStatus())) n++;
+            if (ReversalRetryPolicy.eligible(r.getStatus(), r.getAutoRounds(), t)) n++;
+        }
+        return n;
+    }
+
+    /** REV-06: FAILED + STALE records (see {@link ReversalGatePolicy#isUndelivered}). */
+    private int countUndeliveredReversals() {
+        if (reversalManager == null) return 0;
+        int n = 0;
+        for (ReversalPersistenceManager.PendingReversal r : reversalManager.getPendingReversals()) {
+            if (ReversalGatePolicy.isUndelivered(r.getStatus())) n++;
         }
         return n;
     }
@@ -930,6 +1236,7 @@ public class AtmHostService {
     /** Snapshot of the reversal backlog for the banner, the Admin screen and the POS info reply. */
     public static final class ReversalBacklog {
         public final int activeCount;
+        /** Undelivered records: FAILED + STALE (REV-06). */
         public final int failedCount;
         public final boolean drainRunning;
         public final boolean outOfService;
@@ -945,8 +1252,8 @@ public class AtmHostService {
     }
 
     public ReversalBacklog getReversalBacklog() {
-        int failed = countFailedReversals();
-        return new ReversalBacklog(countReversals(false), failed, processingReversals,
+        int failed = countUndeliveredReversals();
+        return new ReversalBacklog(countActiveReversals(), failed, processingReversals,
                 failed >= ReversalGatePolicy.SAFETY_STOP_FAILED_RECORDS);
     }
 
@@ -956,12 +1263,12 @@ public class AtmHostService {
      */
     private boolean blockedByReversalGate(String who) {
         ReversalGatePolicy.Decision d = ReversalGatePolicy.decide(
-                processingReversals, countReversals(false), countFailedReversals());
+                processingReversals, countActiveReversals(), countUndeliveredReversals());
         if (d.allowed()) return false;
         Log.w(TAG, who + " blocked by reversal gate: " + d.outcome);
         notifyError(d.customerMessage);
         if (d.outcome == ReversalGatePolicy.Outcome.WAIT_START_DRAIN) {
-            triggerReversalDrain(false);
+            triggerReversalDrain(ReversalRetryPolicy.DrainTrigger.POST_TRANSACTION);
         } else if (d.outcome == ReversalGatePolicy.Outcome.OUT_OF_SERVICE) {
             enterOutOfService();
         }
@@ -1017,9 +1324,10 @@ public class AtmHostService {
     private void backgroundRetryTick() {
         try {
             if (!initialized || processingReversals || isTransactionInProgress()) return;
-            if (countReversals(true) == 0) return;
-            Log.d(TAG, "Background reversal retry tick — attempting FAILED records");
-            triggerReversalDrain(true);
+            if (countEligible(ReversalRetryPolicy.DrainTrigger.BACKGROUND) == 0) return;
+            Log.d(TAG, "Background reversal retry tick: attempting FAILED records (max "
+                    + ReversalRetryPolicy.MAX_AUTO_ROUNDS + " automatic rounds each)");
+            triggerReversalDrain(ReversalRetryPolicy.DrainTrigger.BACKGROUND);
         } catch (Throwable t) {
             Log.w(TAG, "Background reversal retry tick failed: " + t.getMessage());
         }
@@ -1029,9 +1337,13 @@ public class AtmHostService {
     public void onNetworkAvailable() {
         ScheduledExecutorService sched = reversalRetryScheduler;
         if (sched == null || sched.isShutdown()) return;
-        if (countReversals(true) == 0) return;
-        try { sched.schedule(this::backgroundRetryTick, 10, TimeUnit.SECONDS); }
-        catch (Exception ignore) {}
+        if (countEligible(ReversalRetryPolicy.DrainTrigger.NETWORK) == 0) return;
+        try {
+            sched.schedule(() -> {
+                if (!initialized || processingReversals || isTransactionInProgress()) return;
+                triggerReversalDrain(ReversalRetryPolicy.DrainTrigger.NETWORK);
+            }, 10, TimeUnit.SECONDS);
+        } catch (Exception ignore) {}
     }
 
     // ---- Operator actions on a single record (Admin screen) ----
@@ -1042,11 +1354,54 @@ public class AtmHostService {
             if (callback != null) callback.onProcessingComplete(0, 0);
             return;
         }
-        reversalManager.markForRetry(transactionId);
+        if (!reversalManager.markForRetry(transactionId)) {
+            // REV-04: a STALE record is never sent again (or the record is gone).
+            Log.w(TAG, "retryReversal refused for " + transactionId + " (stale or not found)");
+            if (callback != null) callback.onProcessingComplete(0, 0);
+            return;
+        }
         reversalDrainExecutor.execute(() -> {
-            DrainResult r = drainPendingReversalsBlocking(false, callback);
+            DrainResult r = drainPendingReversalsBlocking(ReversalRetryPolicy.DrainTrigger.OPERATOR_RETRY, callback);
             if (callback != null) callback.onProcessingComplete(r.cleared, r.failed);
         });
+    }
+
+    /**
+     * Settled item 9 (6.2.28): PENDING_PRESEND records found at app start were orphaned by a crash
+     * or power loss between the pre-persist and the host's reply. If that record's 85 is the last
+     * one sent, the host may have it: drain it as a timeout reversal. Otherwise it is STALE.
+     * Call only at startup, before any transaction can be in flight.
+     */
+    public void sweepOrphanedPresend() {
+        if (reversalManager == null || transactionManager == null) return;
+        if (isTransactionInProgress()) {
+            Log.w(TAG, "Startup sweep skipped: a transaction is in progress");
+            return;
+        }
+        if (!ReversalRetryPolicy.claimStartupSweep()) {
+            Log.d(TAG, "Startup sweep already ran in this process (service rebuild): skipped");
+            return;
+        }
+        int lastSent = transactionManager.getSendGuard().lastSent();
+        for (ReversalPersistenceManager.PendingReversal r : reversalManager.getPendingReversals()) {
+            if (!ReversalPersistenceManager.PendingReversal.STATUS_PENDING_PRESEND.equals(r.getStatus())) continue;
+            String next = ReversalRetryPolicy.presendSweepStatus(r.getSequenceNumber(), lastSent);
+            if (ReversalPersistenceManager.PendingReversal.STATUS_STALE.equals(next)) {
+                reversalManager.promoteToStatus(r.getTransactionId(), HyosungProtocol.REV_REASON_TIMEOUT, next);
+                reversalManager.noteAttemptFailure(r.getTransactionId(),
+                        ReversalPersistenceManager.PendingReversal.STALE_DETAIL);
+            } else {
+                reversalManager.promoteToStatus(r.getTransactionId(), HyosungProtocol.REV_REASON_TIMEOUT, next);
+            }
+            Log.w(TAG, "Startup sweep: orphaned pre-send record " + r.getTransactionId()
+                    + " (seq " + r.getSequenceNumber() + ", last sent " + lastSent + ") -> " + next);
+        }
+        publishReversalBacklog();
+    }
+
+    /** The register (POS) reversal would be refused as stale (REV-04, settled item 10). */
+    public boolean isLastTransactionStale() {
+        return transactionManager != null && transactionManager.isLastTransactionStale();
     }
 
     /**
@@ -1078,12 +1433,12 @@ public class AtmHostService {
      * or operator action.</p>
      */
     public void triggerReversalDrain() {
-        triggerReversalDrain(false);
+        triggerReversalDrain(ReversalRetryPolicy.DrainTrigger.POST_TRANSACTION);
     }
 
-    /** @param includeFailed also attempt FAILED (retry-exhausted) records — background/operator only */
-    public void triggerReversalDrain(final boolean includeFailed) {
-        reversalDrainExecutor.execute(() -> drainPendingReversalsBlocking(includeFailed, null));
+    /** Starts a drain on the drain executor; {@code trigger} decides which records it may attempt. */
+    public void triggerReversalDrain(final ReversalRetryPolicy.DrainTrigger trigger) {
+        reversalDrainExecutor.execute(() -> drainPendingReversalsBlocking(trigger, null));
     }
 
     /** Outcome of one drain run. */
@@ -1140,7 +1495,8 @@ public class AtmHostService {
      * {@code STATUS_PENDING_PRESEND} records are skipped — they belong to in-flight
      * transactions.</p>
      */
-    private DrainResult drainPendingReversalsBlocking(boolean includeFailed, ReversalProcessingCallback callback) {
+    private DrainResult drainPendingReversalsBlocking(ReversalRetryPolicy.DrainTrigger trigger,
+                                                      ReversalProcessingCallback callback) {
         if (!initialized) {
             Log.d(TAG, "drainPendingReversals: not initialized, skipping");
             return new DrainResult(0, 0);
@@ -1149,13 +1505,28 @@ public class AtmHostService {
             Log.d(TAG, "drainPendingReversals: already running, skipping");
             return new DrainResult(0, 0);
         }
-        if (!hasRetryableReversals(includeFailed)) {
+        if (countEligible(trigger) == 0) {
             return new DrainResult(0, 0); // common case, no log noise
         }
 
         processingReversals = true;
-        Log.d(TAG, "Reversal drain loop starting (includeFailed=" + includeFailed + ")");
-        notifyDrainProgress(ReversalProgress.drain("Reversal in progress…"));
+        // KEY-03: a reversal goes out on the shared host connection from this thread, so it
+        // must not run beside a Type 88 (HOST-07). Claimed first, checked second, the
+        // mirror of the key watch. The retry tick, a network return or the next
+        // transaction starts the drain again.
+        if (isKeyDownloadInProgress()) {
+            processingReversals = false;
+            Log.d(TAG, "drainPendingReversals: key download running, deferring");
+            return new DrainResult(0, 0);
+        }
+        // BATCH-01: same for an automatic batch close (its Type 87 forces a reconnect)
+        if (AtmTransactionManager.isBatchCloseRunning()) {
+            processingReversals = false;
+            Log.d(TAG, "drainPendingReversals: automatic batch close running, deferring");
+            return new DrainResult(0, 0);
+        }
+        Log.d(TAG, "Reversal drain loop starting (trigger=" + trigger + ")");
+        notifyDrainProgress(ReversalProgress.drain(ReversalProgress.BODY_IN_PROGRESS));
         publishReversalBacklog();
         try {
             sessionState.postTransactionCheck(true);
@@ -1166,27 +1537,45 @@ public class AtmHostService {
         int processed = 0;
         int failed = 0;
         boolean exhaustionReached = false;
+        boolean bannerOpen = false;   // review C1: an IN_PROGRESS overlay is up for this drain
         try {
-            while (hasRetryableReversals(includeFailed)) {
-                ReversalPersistenceManager.PendingReversal next = pickNextDrainable(includeFailed);
+            while (countEligible(trigger) > 0) {
+                ReversalPersistenceManager.PendingReversal next = pickNextDrainable(trigger);
                 if (next == null) break;
                 final String id = next.getTransactionId();
 
                 Log.d(TAG, "Drain: processing reversal " + id + " (seq=" + next.getSequenceNumber() + ")");
                 if (callback != null) { try { callback.onProcessingReversal(next); } catch (Throwable ignore) {} }
-                notifyDrainProgress(ReversalProgress.record(id, "Reversal in progress…"));
+                notifyDrainProgress(ReversalProgress.record(id, ReversalProgress.BODY_IN_PROGRESS));
+                final ReversalPersistenceManager.PendingReversal rec = next;
+                final String statusBefore = next.getStatus();
+                emitBanner(trigger, ReversalBannerPolicy.Event.STARTED, rec);
+                bannerOpen = ReversalBannerPolicy.stateFor(trigger, ReversalBannerPolicy.Event.STARTED) != null;
 
-                boolean cleared = attemptReversalWithBackoff(next);
+                AtmTransactionManager.ReversalOutcome outcome = attemptReversalWithBackoff(next, trigger);
+                boolean cleared = outcome == AtmTransactionManager.ReversalOutcome.ACCEPTED;
 
                 if (cleared) {
                     processed++;
-                    notifyDrainProgress(ReversalProgress.record(id, "Reversal approved"));
+                    notifyDrainProgress(ReversalProgress.record(id, ReversalProgress.BODY_APPROVED));
+                    emitBanner(trigger, ReversalBannerPolicy.Event.CLEARED, rec);
+                    bannerOpen = false;
                     if (callback != null) { try { callback.onReversalSuccess(next); } catch (Throwable ignore) {} }
+                } else if (outcome == AtmTransactionManager.ReversalOutcome.STALE) {
+                    // REV-04: never sent; a newer transaction went out. Silent (no banner), next record.
+                    failed++;
+                    Log.w(TAG, "Drain: reversal " + id + " is STALE, not sent (newer transaction went out)");
+                    notifyDrainProgress(ReversalProgress.record(id, ReversalProgress.BODY_STALE));
+                    emitBanner(trigger, ReversalBannerPolicy.Event.STALE, rec);
+                    bannerOpen = false;
+                    if (callback != null) { try { callback.onReversalFailed(next, ReversalPersistenceManager.PendingReversal.STALE_DETAIL); } catch (Throwable ignore) {} }
                 } else {
                     failed++;
                     String why = lastAttemptDetail == null ? "retries exhausted" : lastAttemptDetail;
                     Log.w(TAG, "Drain: reversal " + id + " exhausted retries — leaving as FAILED (" + why + ")");
-                    notifyDrainProgress(ReversalProgress.record(id, "Reversal pending — service required"));
+                    notifyDrainProgress(ReversalProgress.record(id, ReversalProgress.BODY_PENDING));
+                    emitBanner(trigger, ReversalBannerPolicy.failureEvent(statusBefore), rec);
+                    bannerOpen = false;
                     if (callback != null) { try { callback.onReversalFailed(next, why); } catch (Throwable ignore) {} }
                     exhaustionReached = true;
                     // Persistent failure means the host is unreachable or rejecting reversals;
@@ -1197,21 +1586,25 @@ public class AtmHostService {
             }
         } finally {
             processingReversals = false;
+            if (bannerOpen) {
+                // Review C1: never leave the button-less amber overlay up (e.g. an exception mid-attempt).
+                emitBanner(ReversalBannerPolicy.Shown.HIDE, 0, 0);
+            }
             Log.d(TAG, "Reversal drain loop complete: " + processed + " cleared, " + failed + " failed");
-            int failedOnDisk = countFailedReversals();
+            int failedOnDisk = countUndeliveredReversals();
             if (failedOnDisk >= ReversalGatePolicy.SAFETY_STOP_FAILED_RECORDS) {
                 // Safety stop: a pattern of unsendable reversals, not one stuck record.
                 Log.e(TAG, failedOnDisk + " FAILED reversal records — terminal entering OUT_OF_SERVICE");
-                notifyDrainProgress(ReversalProgress.drain("Out of service — pending reversals"));
+                notifyDrainProgress(ReversalProgress.drain(ReversalProgress.BODY_OUT_OF_SERVICE));
                 enterOutOfService();
             } else if (exhaustionReached) {
                 // Trade and alert: the terminal stays in service; the record is retried
                 // in the background and shown on the banner / Admin screen.
-                notifyDrainProgress(ReversalProgress.drain("Reversal pending — service required"));
-                notifyOperatorAlert("Reversal pending — service required");
+                notifyDrainProgress(ReversalProgress.drain(ReversalProgress.BODY_PENDING));
+                notifyOperatorAlert(ReversalProgress.BODY_PENDING);
                 try { sessionState.reversalRecoveryCleared(); } catch (IllegalStateException ignore) {}
             } else if (processed > 0) {
-                notifyDrainProgress(ReversalProgress.drain("Reversal complete (" + processed + " sent)"));
+                notifyDrainProgress(ReversalProgress.drain(ReversalProgress.bodyComplete(processed)));
                 try { sessionState.reversalRecoveryCleared(); } catch (IllegalStateException ignore) {}
             } else {
                 try { sessionState.reversalRecoveryCleared(); } catch (IllegalStateException ignore) {}
@@ -1227,6 +1620,37 @@ public class AtmHostService {
      * for one record) so MainActivity can route drain state to the banner and record
      * state to the one receipt it belongs to.
      */
+    /**
+     * REV-03: receives centre-banner events. Separate from {@link #listener}, which
+     * {@link #sendReversalSync} and the POS reversal wrapper swap out temporarily (settled item 4).
+     */
+    public interface ReversalBannerSink {
+        void onReversalBanner(ReversalBannerPolicy.Shown state, long amountCents, long createdMillis);
+    }
+
+    private volatile ReversalBannerSink bannerSink;
+
+    public void setReversalBannerSink(ReversalBannerSink sink) {
+        this.bannerSink = sink;
+    }
+
+    private void emitBanner(ReversalRetryPolicy.DrainTrigger trigger, ReversalBannerPolicy.Event event,
+                            ReversalPersistenceManager.PendingReversal rec) {
+        ReversalBannerPolicy.Shown shown = ReversalBannerPolicy.stateFor(trigger, event);
+        if (shown == null || rec == null) return;
+        emitBanner(shown, rec.getAmountCents(), rec.getCreatedTime());
+    }
+
+    private void emitBanner(ReversalBannerPolicy.Shown shown, long amountCents, long createdMillis) {
+        ReversalBannerSink sink = bannerSink;
+        if (sink == null) return;
+        try {
+            sink.onReversalBanner(shown, amountCents, createdMillis);
+        } catch (Throwable t) {
+            Log.w(TAG, "reversal banner sink threw", t);
+        }
+    }
+
     private void notifyDrainProgress(String message) {
         AtmEventListener l = listener;
         if (l != null) {
@@ -1254,24 +1678,25 @@ public class AtmHostService {
      *
      * <p>Backoff schedule: 1s, 2s, 4s, 8s, 16s (capped at 30s).</p>
      */
-    private boolean attemptReversalWithBackoff(ReversalPersistenceManager.PendingReversal rev) {
+    private AtmTransactionManager.ReversalOutcome attemptReversalWithBackoff(
+            ReversalPersistenceManager.PendingReversal rev, ReversalRetryPolicy.DrainTrigger trigger) {
         String state = rev.getStatus();
         long backoff = REVERSAL_BACKOFF_INITIAL_MS;
         lastAttemptDetail = null;
+        AtmTransactionManager.ReversalOutcome outcome = AtmTransactionManager.ReversalOutcome.NO_REPLY;
         for (int attempt = 1; attempt <= reversalMaxRetries; attempt++) {
             reversalManager.updateReversalStatus(rev.getTransactionId(),
                     ReversalPersistenceManager.PendingReversal.STATUS_PROCESSING, null);
 
-            boolean ok;
             try {
-                ok = attemptByState(rev, state, attempt);
+                outcome = attemptByState(rev, state, attempt);
             } catch (Throwable t) {
-                ok = false;
+                outcome = AtmTransactionManager.ReversalOutcome.NO_REPLY;
                 lastAttemptDetail = t.getClass().getSimpleName() + ": " + t.getMessage();
                 Log.e(TAG, "Drain: attempt " + attempt + " threw: " + t.getMessage(), t);
             }
 
-            if (ok) {
+            if (outcome == AtmTransactionManager.ReversalOutcome.ACCEPTED) {
                 // Task #5: mark processor destination completed
                 rev.setUploadStatusFor(
                         ReversalPersistenceManager.PendingReversal.DEST_PROCESSOR,
@@ -1282,37 +1707,49 @@ public class AtmHostService {
                 castech.emvtxn.atm.TransactionJournal.markReversed(context, rev.getTransactionId());
                 Log.d(TAG, "Drain: reversal " + rev.getTransactionId()
                         + " cleared on attempt " + attempt + " (state was " + state + ")");
-                return true;
+                return outcome;
             }
             // Keep the reason on the record so the Admin screen can show WHY it is stuck.
             if (lastAttemptDetail == null && transactionManager != null) {
                 lastAttemptDetail = transactionManager.getLastReversalFailure();
             }
             reversalManager.noteAttemptFailure(rev.getTransactionId(), lastAttemptDetail);
-            Log.w(TAG, "Drain: attempt " + attempt + "/" + reversalMaxRetries
-                    + " failed for " + rev.getTransactionId() + " (state " + state + "): " + lastAttemptDetail);
+            Log.w(TAG, "Drain: attempt " + attempt + "/" + reversalMaxRetries + " " + outcome
+                    + " for " + rev.getTransactionId() + " (state " + state + "): " + lastAttemptDetail);
+            if (ReversalRetryPolicy.stopAttemptsAfter(outcome)) {
+                break;   // STALE: never send; REJECTED: the host answered, asking again won't change it
+            }
             if (attempt < reversalMaxRetries) {
                 try {
                     Thread.sleep(backoff);
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
-                    return false;
+                    break;
                 }
                 backoff = Math.min(backoff * 2, 30_000L);
             }
         }
+        String detail;
+        if (outcome == AtmTransactionManager.ReversalOutcome.STALE) {
+            detail = ReversalPersistenceManager.PendingReversal.STALE_DETAIL;
+        } else if (outcome == AtmTransactionManager.ReversalOutcome.REJECTED) {
+            detail = (lastAttemptDetail == null ? "host rejected" : lastAttemptDetail) + " (not retried automatically)";
+        } else {
+            detail = lastAttemptDetail == null ? "All " + reversalMaxRetries + " retries exhausted"
+                    : lastAttemptDetail + " (after " + reversalMaxRetries + " attempts)";
+        }
         reversalManager.updateReversalStatus(rev.getTransactionId(),
-                ReversalPersistenceManager.PendingReversal.STATUS_FAILED,
-                (lastAttemptDetail == null ? "All " + reversalMaxRetries + " retries exhausted"
-                        : lastAttemptDetail + " (after " + reversalMaxRetries + " attempts)"));
-        return false;
+                ReversalRetryPolicy.statusAfter(outcome), detail);
+        reversalManager.setAutoRounds(rev.getTransactionId(),
+                ReversalRetryPolicy.autoRoundsAfter(rev.getAutoRounds(), trigger, outcome));
+        return outcome;
     }
 
     /**
      * Performs a single attempt for a reversal record, branching on the record's
      * state. Returns true if the attempt cleared the record.
      */
-    private boolean attemptByState(ReversalPersistenceManager.PendingReversal rev,
+    private AtmTransactionManager.ReversalOutcome attemptByState(ReversalPersistenceManager.PendingReversal rev,
                                     String state, int attempt) {
         // RECONNECT_AND_EXIT: verify host connectivity; if reachable, the
         // original transaction state is presumed reconciled and the record
@@ -1321,10 +1758,10 @@ public class AtmHostService {
             boolean openOk = openSession();
             if (openOk) {
                 Log.d(TAG, "Drain: RECONNECT_AND_EXIT — host reachable, clearing without send");
-                return true;
+                return AtmTransactionManager.ReversalOutcome.ACCEPTED;
             }
             lastAttemptDetail = "host unreachable (reconnect failed)";
-            return false;
+            return AtmTransactionManager.ReversalOutcome.NO_REPLY;
         }
 
         // RECONNECT_AND_REVERSE: verify host connectivity first, then dispatch reversal
@@ -1333,7 +1770,7 @@ public class AtmHostService {
             if (!openOk) {
                 Log.d(TAG, "Drain: RECONNECT_AND_REVERSE — reconnect failed on attempt " + attempt);
                 lastAttemptDetail = "host unreachable (reconnect failed)";
-                return false;
+                return AtmTransactionManager.ReversalOutcome.NO_REPLY;
             }
             // Reconnected — now dispatch the reversal
             return sendReversalSync(rev);
@@ -1479,16 +1916,14 @@ public class AtmHostService {
      * Picks the next drainable pending reversal. Returns null if none.
      * Skips {@code STATUS_PENDING_PRESEND} records (those belong to in-flight transactions).
      */
-    private ReversalPersistenceManager.PendingReversal pickNextDrainable(boolean includeFailed) {
+    private ReversalPersistenceManager.PendingReversal pickNextDrainable(ReversalRetryPolicy.DrainTrigger trigger) {
         List<ReversalPersistenceManager.PendingReversal> all = reversalManager.getPendingReversals();
-        // Active records first; FAILED ones only when asked (background / operator).
+        // Active records first; then FAILED ones the trigger may attempt (REV-05).
         for (ReversalPersistenceManager.PendingReversal r : all) {
             if (ReversalGatePolicy.isActive(r.getStatus())) return r;
         }
-        if (includeFailed) {
-            for (ReversalPersistenceManager.PendingReversal r : all) {
-                if (ReversalGatePolicy.isRetryable(r.getStatus())) return r;
-            }
+        for (ReversalPersistenceManager.PendingReversal r : all) {
+            if (ReversalRetryPolicy.eligible(r.getStatus(), r.getAutoRounds(), trigger)) return r;
         }
         return null;
     }
@@ -1500,6 +1935,12 @@ public class AtmHostService {
      * @param callback Callback for processing results
      */
     public void processPendingReversals(final ReversalProcessingCallback callback) {
+        processPendingReversals(ReversalRetryPolicy.DrainTrigger.OPERATOR_PROCESS, callback);
+    }
+
+    /** @param trigger BOOT at app start (counts as an automatic round), OPERATOR_PROCESS from Admin */
+    public void processPendingReversals(final ReversalRetryPolicy.DrainTrigger trigger,
+                                        final ReversalProcessingCallback callback) {
         if (!initialized || reversalManager == null) {
             if (callback != null) callback.onProcessingComplete(0, 0);
             return;
@@ -1509,8 +1950,8 @@ public class AtmHostService {
             if (callback != null) callback.onProcessingComplete(0, 0);
             return;
         }
-        if (!hasRetryableReversals(true)) {
-            Log.d(TAG, "No pending reversals to process");
+        if (countEligible(trigger) == 0) {
+            Log.d(TAG, "No pending reversals to process (trigger=" + trigger + ")");
             if (callback != null) callback.onProcessingComplete(0, 0);
             return;
         }
@@ -1518,7 +1959,7 @@ public class AtmHostService {
         // executor (one drain at a time, same backoff, same bookkeeping as the
         // post-transaction drain — the old separate thread raced the drain).
         reversalDrainExecutor.execute(() -> {
-            DrainResult r = drainPendingReversalsBlocking(true, callback);
+            DrainResult r = drainPendingReversalsBlocking(trigger, callback);
             if (callback != null) callback.onProcessingComplete(r.cleared, r.failed);
             Log.d(TAG, "Reversal processing complete: " + r.cleared + " success, " + r.failed + " failed");
         });
@@ -1528,77 +1969,34 @@ public class AtmHostService {
      * Sends a reversal synchronously (blocking).
      * Used internally for processing pending reversals.
      */
-    private boolean sendReversalSync(ReversalPersistenceManager.PendingReversal pending) {
+    private AtmTransactionManager.ReversalOutcome sendReversalSync(ReversalPersistenceManager.PendingReversal pending) {
         if (!initialized || transactionManager == null) {
-            return false;
+            return AtmTransactionManager.ReversalOutcome.NO_REPLY;
         }
-
-        // Convert to ReversalRequest
+        // Rebuilt from the persisted record, so it survives an app restart (the in-memory
+        // currentRequest/currentResponse path does not). sendReversalDirectOutcome is
+        // synchronous; the guard inside it refuses a stale reversal without writing (REV-04).
         ReversalRequest request = reversalManager.toReversalRequest(pending, config.getRoutingId());
 
-        // Use a blocking call to send the reversal
-        // Note: This is a simplified implementation. In production, you'd want
-        // proper async handling with a synchronization mechanism.
-        final boolean[] result = {false};
-        final Object lock = new Object();
-
-        // Temporarily override the listener to capture the result
+        // Keep the UI listener from seeing this result as a customer reversal result.
         AtmEventListener originalListener = this.listener;
-
         this.listener = new AtmEventListener() {
-            @Override
-            public void onProgress(String message) {}
-
-            @Override
-            public void onError(String error) {
-                synchronized (lock) {
-                    result[0] = false;
-                    lock.notifyAll();
-                }
-            }
-
-            @Override
-            public void onTransactionApproved(String responseCode, String referenceNumber, String authDate, String authTime,
-                    long accountBalanceCents, long availableBalanceCents, String displayMessage) {}
-
-            @Override
-            public void onTransactionDeclined(String responseCode, String responseMessage, boolean retainCard) {}
-
-            @Override
-            public void onBalanceReceived(String responseCode, long accountBalanceCents, long availableBalanceCents) {}
-
-            @Override
-            public void onKeysLoaded(String keyCheckValue) {}
-
-            @Override
-            public void onReversalComplete(boolean success) {
-                synchronized (lock) {
-                    result[0] = success;
-                    lock.notifyAll();
-                }
-            }
-
-            @Override
-            public void onHealthCheckResult(boolean success) {}
-
-            @Override
-            public void onHostTotalsReceived(HostTotalsResponse response) {}
+            @Override public void onProgress(String message) {}
+            @Override public void onError(String error) {}
+            @Override public void onTransactionApproved(String responseCode, String referenceNumber, String authDate,
+                    String authTime, long accountBalanceCents, long availableBalanceCents, String displayMessage) {}
+            @Override public void onTransactionDeclined(String responseCode, String responseMessage, boolean retainCard) {}
+            @Override public void onBalanceReceived(String responseCode, long accountBalanceCents, long availableBalanceCents) {}
+            @Override public void onKeysLoaded(String keyCheckValue) {}
+            @Override public void onReversalComplete(boolean success) {}
+            @Override public void onHealthCheckResult(boolean success) {}
+            @Override public void onHostTotalsReceived(HostTotalsResponse response) {}
         };
-
         try {
-            // Use the reconstituted ReversalRequest from the persisted record —
-            // NOT transactionManager.sendReversal(reason), which depends on
-            // in-memory currentRequest/currentResponse that don't survive an
-            // app restart. That's the bug that left REV* records stuck.
-            // sendReversalDirect is synchronous (it blocks on retries internally),
-            // so we don't need the lock.wait() that the old in-memory path relied on.
-            result[0] = transactionManager.sendReversalDirect(request);
+            return transactionManager.sendReversalDirectOutcome(request);
         } finally {
-            // Restore original listener
             this.listener = originalListener;
         }
-
-        return result[0];
     }
 
     /**
@@ -1710,6 +2108,7 @@ public class AtmHostService {
      */
     public void shutdown() {
         Log.d(TAG, "Shutting down ATM Host Service");
+        stopKeyWatch();
 
         if (transactionManager != null) {
             transactionManager.shutdown();
@@ -1856,6 +2255,14 @@ public class AtmHostService {
 
         @Override
         public void onReversalComplete(boolean success) {
+            if (registerReversalBanner) {
+                registerReversalBanner = false;
+                boolean stale = transactionManager != null
+                        && transactionManager.getLastReversalOutcome() == AtmTransactionManager.ReversalOutcome.STALE;
+                emitBanner(success ? ReversalBannerPolicy.Shown.REVERSED
+                                : stale ? ReversalBannerPolicy.Shown.HIDE : ReversalBannerPolicy.Shown.NOT_COMPLETED,
+                        registerBannerAmount, registerBannerTime);
+            }
             if (listener != null) {
                 listener.onReversalComplete(success);
             }

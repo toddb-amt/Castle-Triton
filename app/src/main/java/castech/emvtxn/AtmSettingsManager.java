@@ -26,6 +26,8 @@ public class AtmSettingsManager {
     private static final String KEY_USE_FLAT_FEE = "use_flat_fee";
     private static final String KEY_TIPS_ENABLED = "tips_enabled";   // TIP-01 (6.2.14)
     private static final String KEY_SWIPE_ENABLED = "swipe_enabled"; // MSR-01 (6.2.14)
+    private static final String KEY_RECEIPT_PRINTING = "receipt_printing"; // RCPT-04 (6.2.21)
+    private static final String KEY_AUTO_BATCH_TIME = "auto_batch_time"; // BATCH-01 (6.2.27)
     private static final String KEY_FLAT_FEE_AMOUNT = "flat_fee_amount";
     private static final String KEY_PERCENTAGE_FEE = "percentage_fee";
     private static final String KEY_MIN_AMOUNT = "min_amount";
@@ -108,6 +110,8 @@ public class AtmSettingsManager {
         GlobalPara.atmUseFlatFee = regularPrefs.getBoolean(KEY_USE_FLAT_FEE, true);
         GlobalPara.atmTipsEnabled = regularPrefs.getBoolean(KEY_TIPS_ENABLED, false);
         GlobalPara.atmSwipeEnabled = regularPrefs.getBoolean(KEY_SWIPE_ENABLED, true);
+        GlobalPara.atmReceiptPrinting = regularPrefs.getBoolean(KEY_RECEIPT_PRINTING, true);
+        GlobalPara.atmAutoBatchTime = loadAutoBatchTime(regularPrefs);
         GlobalPara.atmFlatFeeAmount = getDouble(regularPrefs, KEY_FLAT_FEE_AMOUNT, 3.00);
         GlobalPara.atmPercentageFee = getDouble(regularPrefs, KEY_PERCENTAGE_FEE, 0.0);
         GlobalPara.atmMinAmount = getDouble(regularPrefs, KEY_MIN_AMOUNT, 20.00);
@@ -183,6 +187,8 @@ public class AtmSettingsManager {
         regularEditor.putBoolean(KEY_USE_FLAT_FEE, GlobalPara.atmUseFlatFee);
         regularEditor.putBoolean(KEY_TIPS_ENABLED, GlobalPara.atmTipsEnabled);
         regularEditor.putBoolean(KEY_SWIPE_ENABLED, GlobalPara.atmSwipeEnabled);
+        regularEditor.putBoolean(KEY_RECEIPT_PRINTING, GlobalPara.atmReceiptPrinting);
+        regularEditor.putString(KEY_AUTO_BATCH_TIME, GlobalPara.atmAutoBatchTime.toParam());
         putDouble(regularEditor, KEY_FLAT_FEE_AMOUNT, GlobalPara.atmFlatFeeAmount);
         putDouble(regularEditor, KEY_PERCENTAGE_FEE, GlobalPara.atmPercentageFee);
         putDouble(regularEditor, KEY_MIN_AMOUNT, GlobalPara.atmMinAmount);
@@ -229,6 +235,8 @@ public class AtmSettingsManager {
         editor.putBoolean(KEY_USE_FLAT_FEE, GlobalPara.atmUseFlatFee);
         editor.putBoolean(KEY_TIPS_ENABLED, GlobalPara.atmTipsEnabled);
         editor.putBoolean(KEY_SWIPE_ENABLED, GlobalPara.atmSwipeEnabled);
+        editor.putBoolean(KEY_RECEIPT_PRINTING, GlobalPara.atmReceiptPrinting);
+        editor.putString(KEY_AUTO_BATCH_TIME, GlobalPara.atmAutoBatchTime.toParam());
         putDouble(editor, KEY_FLAT_FEE_AMOUNT, GlobalPara.atmFlatFeeAmount);
         putDouble(editor, KEY_PERCENTAGE_FEE, GlobalPara.atmPercentageFee);
         putDouble(editor, KEY_MIN_AMOUNT, GlobalPara.atmMinAmount);
@@ -328,6 +336,7 @@ public class AtmSettingsManager {
         sb.append("\nProcessor: ").append(GlobalPara.atmProcessorType);
         sb.append("\nTips: ").append(GlobalPara.atmTipsEnabled ? "on" : "off");
         sb.append("\nSwipe: ").append(GlobalPara.atmSwipeEnabled ? "on" : "off");
+        sb.append("\nReceipt printing: ").append(GlobalPara.atmReceiptPrinting ? "on" : "off");
         sb.append("\nFee Type: ").append(GlobalPara.atmUseFlatFee ? "Flat" : "Percentage");
         if (GlobalPara.atmUseFlatFee) {
             sb.append("\nFee Amount: $").append(String.format("%.2f", GlobalPara.atmFlatFeeAmount));
@@ -337,5 +346,14 @@ public class AtmSettingsManager {
         sb.append("\nMin Amount: $").append(String.format("%.2f", GlobalPara.atmMinAmount));
         sb.append("\nMax Amount: $").append(String.format("%.2f", GlobalPara.atmMaxAmount));
         return sb.toString();
+    }
+
+    /** BATCH-01: the stored auto_batch_time; off when absent or unreadable. */
+    private static AutoBatchTime loadAutoBatchTime(SharedPreferences prefs) {
+        try {
+            return AutoBatchTime.parse(prefs.getString(KEY_AUTO_BATCH_TIME, "off"));
+        } catch (RuntimeException bad) {
+            return AutoBatchTime.OFF;
+        }
     }
 }
