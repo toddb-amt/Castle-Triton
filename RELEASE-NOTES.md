@@ -48,6 +48,36 @@ Template:
 
 ---
 
+## 6.2.29 · 2026-11-29 · no periodic Type 89 health check (HC-01) · base 6.2.28 · versionCode 91
+
+### Highlights
+The terminal no longer sends a Type 89 health check every 6 minutes. The EFX mux has no handler
+for Type 89: it threw an exception on every one and closed the connection without a reply (about
+240 a day per terminal, about 8,700 exceptions in 9.7 hours on the OR1 mux on 2026-11-28). Nothing
+on the terminal used the result. Each one cost a fresh TLS connection, which matters on cellular
+data. Everything else is exactly 6.2.28.
+
+### What operators and customers will notice
+- Nothing on screen. Withdrawals, balance inquiries, reversals, key downloads, batch close and the
+  register path are unchanged.
+- On the mux: the `ClientTask:247` "StringIndexOutOfBoundsException ... length 0" errors from these
+  terminals stop once they run 6.2.29.
+
+### Fixes
+- **Host:** periodic Type 89 removed (HC-01). The mux answered none of them; the terminal only logged
+  the result. Real ATMs on the same mux send an H0 status message instead, and our Type 85 already
+  carries the status block in field 12. The background reversal retry schedule, which was started by
+  the same setting, still starts.
+
+### Verification
+- See the 6.2.29 hand-off folder BUILD-INFO.txt.
+
+### Upgrade notes
+- CasHUB plain-install push, no new CasHUB parameter. The 6.2.28 notes (reversal records check
+  before the push) apply if a terminal moves straight from 6.2.27 or older.
+
+---
+
 ## 6.2.28 · 2026-11-25 · reversal safety (REV-03 to REV-08) and Network Configuration · base 6.2.27 · versionCode 90
 
 ### Highlights

@@ -172,9 +172,12 @@ public class AtmHostService {
             // Task #10: load operator-overridable reversal config from SharedPreferences
             loadReversalConfigFromPrefs();
 
-            // Task #8: auto-start periodic Type 89 health check if enabled
+            // HC-01 (6.2.29): no periodic Type 89. The EFX mux has no Type 89 handler: it threw
+            // on every one and closed the socket without a reply (about 240 a day per terminal),
+            // and nothing on the terminal used the result. Real ATMs on that mux send H0, and our
+            // Type 85 already carries the status block in field 12. The flag still starts the
+            // background reversal retry schedule.
             if (processorConfig.isHealthCheckEnabled()) {
-                startPeriodicHealthCheck();
                 startReversalRetrySchedule();
             }
 
