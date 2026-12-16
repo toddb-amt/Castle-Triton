@@ -309,6 +309,11 @@ public class AtmHostService {
         return keyDownloadInProgress || AtmTransactionManager.isKeyDownloadRunning();
     }
 
+    /** HOST-16: a reversal drain is sending; rebuilding the service now would cut it off. */
+    public boolean isReversalDrainRunning() {
+        return processingReversals;
+    }
+
     /** BATCH-01: an automatic batch close holds the host connection (walk-up and register wait). */
     public boolean isBatchCloseInProgress() {
         return AtmTransactionManager.isBatchCloseRunning();
@@ -323,6 +328,13 @@ public class AtmHostService {
         if (!initialized || castech.emvtxn.GlobalPara.atmDukptEnabled) return;
         if (hasWorkingKeys()
                 || !KeyRenewalPolicy.mayStartDownload(isKeyDownloadInProgress(), isBatchCloseInProgress())) return;
+        // HOST-17: a register retrying every few seconds must not put a Type 88 out each time
+        long wait = KeyRequestBackoff.SHARED.waitMs(System.currentTimeMillis());
+        if (wait > 0) {
+            Log.d(TAG, "Register request refused for the key; last key request failed, next allowed in "
+                    + (wait / 1000) + "s");
+            return;
+        }
         Log.w(TAG, "Register request refused for the key — starting a key download");
         performStartupKeyRenewal(null);
     }

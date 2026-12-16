@@ -48,6 +48,115 @@ Template:
 
 ---
 
+## 6.2.30 · 2026-12-15 · chip data presents a cash ATM (EMV-02/03), host settings live, key request limits, top message bar · base 6.2.29 · versionCode 92
+
+### Highlights
+The chip data now tells the card and the network that this terminal is a cash ATM (EMV-02). A
+processor review found the EMV data sent to Pulse described an attended merchant terminal (Terminal
+Type 22, no cash capability, a fixed sample serial) while the rest of the message said ATM cash
+withdrawal. Plus five small fixes from the field. A CasHUB change to the host, port, terminal ID or processor now
+takes effect without restarting the app (HOST-16). A terminal that cannot get a working key no longer
+floods the MUX with key requests: one request per customer, then at most one every 5 minutes (HOST-17).
+Short messages now show in a bar at the top of the screen instead of at the bottom over Exit Admin
+(UI-01). The Wi-Fi icon shows the right bars when Location is switched off (NET-02).
+
+### What operators and customers will notice
+- **Chip and tap cards.** Nothing changes on screen. The card is now told it is at an unattended
+  bank ATM, so a card whose issuer blocks ATM use is refused by the card itself instead of reaching
+  the host. Watch for any rise in declines or tap read errors after the update.
+- **Messages at the top.** "Printer test successful", "Invalid PIN", "Duplicate receipt printed" and
+  the other short messages appear in a dark bar under the title bar for 3 seconds (5 for longer
+  ones). Tap it to hide it sooner. Nothing covers the bottom buttons any more.
+- **No-key wait.** A customer who starts a transaction while the terminal has no working key sees
+  "Terminal starting up. Please wait..." for up to a minute (longer only while a key download is
+  actually running, 3 minutes at most), then "Terminal not ready. CALL SUPPORT." Before, the wait
+  could run well over 2.5 minutes and ended with "please try again shortly".
+- **Wi-Fi icon.** Shows bars on a connected terminal even with Location off (it showed an empty icon).
+- **Wording.** No dashes in on-screen messages, the paper-out banner or the receipt print button.
+  Raw error text ("Printer error: <exception>") is replaced by plain wording; the detail stays in
+  the log.
+
+### Fixes
+**Transaction / EMV**
+- The EMV data (DE55 at Pulse) described an attended merchant terminal: Terminal Type 9F35 = 22 on
+  chip and most tap brands (Visa tap sent 00, Discover none), Additional Terminal Capabilities 9F40
+  without the cash bit, and Interface Device Serial 9F1E fixed at the sample values 12345678 or
+  S1F4PRO1 on every terminal. Now 9F35 = 14 (financial institution, unattended, online only) and
+  9F40 = 8800F0F001 (cash and inquiry) in the chip config and every tap entry (Interac and MyDebit
+  entries unchanged), and 9F1E = the last 8 characters of the terminal's factory serial, filled in
+  when the kernel configs load so the card and the host see the same value. A kernel default 9F1E
+  (zeros, 12345678, S1F4PRO1) is also replaced. Transaction Type 9C was already 01 (cash) or 31
+  (balance inquiry) on chip. EMV-02.
+- A tap balance inquiry sent Transaction Type 9C = 01 (cash) while the request said balance inquiry
+  (DE3 31). It now sends 31, as chip does, and the tap config has a 31 entry for Visa, Mastercard,
+  US Common Debit and Discover (copies of each brand's cash entry). EMV-03.
+
+**Host / network**
+- A CasHUB push that changed `host_address`, `host_port`, `terminal_id`, `processor` (or TLS or
+  protocol) was saved but the running host service kept the old values until an app restart or
+  Admin's Request New Working Key; the 2026-10-19 TID incident needed a restart per terminal. The
+  push now rebuilds the host service when the host block changed, after any customer, register,
+  host transaction, batch close, key download or reversal drain has finished and the terminal is
+  back on the idle screen. The rebuild clears the old key and asks for a new one under the new
+  terminal ID. A key reply that reaches the replaced service is never loaded, and its download
+  stops retrying. HOST-16.
+- A terminal without a key sent a new Type 88 on every 1.5 s check of the customer's wait screen
+  (44 in 41 minutes on the bench); each one makes the MUX rotate the key. One shared back-off now
+  holds every automatic key request: 15 s after a failure, doubling to 5 minutes, and 5 minutes at
+  once when the host's reply carries no key at all (an unknown terminal ID), with a log line saying
+  so. A key that arrives but fails to load on the terminal (TMK, decrypt) uses the normal wait. The wait screen asks once per customer; register refusals respect the same back-off; the
+  start-up retry chain keeps retrying every 5 minutes at most, so a terminal still recovers on its
+  own. Admin's Request New Working Key is not held back. A host settings change clears the wait.
+  HOST-17.
+- Wi-Fi bars come from the network's own signal strength, which needs no Location; Android 13
+  hides the Wi-Fi details the icon used from apps when Location is off. NET-02.
+
+**Admin / Other**
+- Toasts replaced by the top message bar (38 messages). UI-01.
+- An NPE on every card-detection start ("Error stopping LED") when the contactless idle pattern
+  had never started, and two healthy-status lines logged at error level ("Thread is alive after
+  500ms", "threadTxn.start() returned"), cleaned up.
+
+### Known issues and deferred
+- The transaction-start check still sleeps 500 ms on the screen thread (unchanged).
+- Review minor, deferred: one CasHUB push that changes both the POS and the host settings while a
+  register sale is in flight can, in a narrow window, start the POS connection twice (POS restart on
+  the screen thread, host rebuild on its own thread).
+- EMV-02: 9F40 bytes 2 to 5 (input, output, code table) are unchanged from the old chip value; if
+  the processor supplies the exact profile of a correctly coded ATM, match it in a later release.
+  Card brand certification impact of the terminal type change is to be confirmed with Castles.
+- Other backlog items (POS-16, ACCT-01, TAP-04, TAP-06, SEC-02, LOG-01) are unchanged.
+
+### Verification
+- Unit tests (new): `AtmTerminalProfileTest` 8 and `ContactlessConfigAtmProfileTest` 1 (pin the
+  shipped chip and tap configs and the 9F1E fill-in), `KeyRequestBackoffTest` 11, `ReadinessGatePolicyTest` 8, `HostReinitPolicyTest` 11,
+  `SignalLevelsTest` 6. Full suite 892, 889 pass; the 3 failures are the known pre-existing ones
+  (EmvTagEnhancerTest ×2, testProcessorConfigDns), unchanged from main.
+- Independent code review: two important findings (rebuild during a key download, rebuild during a
+  reversal drain) and three minors fixed with tests; one minor deferred (above).
+- EMV-02 independent review: no high findings; one medium (kernel default 9F1E on Visa-family taps
+  would not be replaced) and three minors (debug AID button wrote the old profile, serial
+  characters unsafe in XML, repeated serial reads after a failure) fixed with tests. EMV-03 tests:
+  `AtmTerminalProfileTest` (9C by type) and `ContactlessConfigAtmProfileTest` (every cash tap entry
+  has an identical 31 entry). Full suite 896, 893 pass; the same 3 pre-existing failures.
+- Bench EMV-02 (2026-12-15, debug build): chip balance inquiry, Visa tap balance inquiry and chip
+  withdrawal APPROVED at the processor; all three sent 9F35 14, 9F40 8800F0F001, 9F1E = this
+  terminal's serial, 9F39 05/07. The Visa tap balance inquiry sent 9C 01, which led to EMV-03.
+- Bench EMV-03 (same day, rebuilt debug build): Visa tap balance inquiry 9C 31 APPROVED; Mastercard
+  tap balance inquiry 9C 31 answered by the processor (issuer Do not honor, credit card); Visa tap
+  withdrawal 9C 01 APPROVED after one incorrect-PIN (55) retry. All sent 9F35 14, 9F40 8800F0F001 and
+  the real 9F1E. Scheduled batch close ran cleanly during the session.
+- Not exercised on a terminal before release: CasHUB host or TID change without a restart (HOST-16),
+  the no-key wait and request limits (HOST-17), the Wi-Fi icon with Location off (NET-02), the message
+  bar on Admin (UI-01), Mastercard on chip, and the release-signed APK itself.
+- Released from the working tree before it was committed. The commit has the same app code as the
+  signed APK (SHA-256 33fd241d30d3c7edf1afe70b9b7c8f07ba83bd75df98ecd5f89c5c5a5bc0353f).
+
+### Upgrade notes
+- CasHUB plain-install push. No new CasHUB parameter.
+
+---
+
 ## 6.2.29 · 2026-11-29 · no periodic Type 89 health check (HC-01) · base 6.2.28 · versionCode 91
 
 ### Highlights

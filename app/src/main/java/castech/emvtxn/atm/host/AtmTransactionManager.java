@@ -953,9 +953,28 @@ public class AtmTransactionManager {
         keyDownloadsActive.incrementAndGet();
         try {
             downloadKeysSyncLocked();
+            if (!shutDown) KeyRequestBackoff.SHARED.onSuccess();   // HOST-17
+        } catch (KeyNotIssuedException e) {
+            if (shutDown) throw e;   // a replaced instance: its answer is about the old settings
+            long wait = KeyRequestBackoff.SHARED.onFailure(System.currentTimeMillis(), true);
+            Log.e(TAG, "Key download: host answered but issued no usable key for terminal ID "
+                    + (config != null ? config.getTerminalId() : "?")
+                    + " (terminal ID not recognised by the host?). Next automatic request in "
+                    + (wait / 1000) + "s");
+            throw e;
+        } catch (Exception e) {
+            if (shutDown) throw e;
+            long wait = KeyRequestBackoff.SHARED.onFailure(System.currentTimeMillis(), false);
+            Log.w(TAG, "Key download failed; next automatic request in " + (wait / 1000) + "s");
+            throw e;
         } finally {
             keyDownloadsActive.decrementAndGet();
         }
+    }
+
+    /** HOST-17: the host answered the Type 88 but the reply carried no usable key. */
+    public static final class KeyNotIssuedException extends Exception {
+        KeyNotIssuedException(String message) { super(message); }
     }
 
     private void downloadKeysSyncLocked() throws Exception {
@@ -991,6 +1010,9 @@ public class AtmTransactionManager {
 
         for (int attempt = 1; attempt <= maxRetries; attempt++) {
             try {
+                if (shutDown) {
+                    throw new Exception("Key download stopped: host service replaced");
+                }
                 Log.d(TAG, "Key download attempt " + attempt + " of " + maxRetries);
 
                 // Disconnect first if we had a previous failed attempt
@@ -1037,6 +1059,17 @@ public class AtmTransactionManager {
                     return;
                 }
 
+                // A reply that lands after this instance was replaced belongs to the old
+                // settings: never load or persist it (6.2.30 review I1).
+                if (shutDown) {
+                    throw new Exception("Key download stopped: host service replaced");
+                }
+                // HOST-17: empty key parts = the host does not know this terminal ID
+                if (KeyRequestBackoff.replyCarriesNoKey(response.isTr31Format(),
+                        response.getWorkingKeyPart1(), response.getWorkingKeyPart2(),
+                        response.getTr31KeyBlock())) {
+                    throw new KeyNotIssuedException("Host issued no working key");
+                }
                 // MKSK mode: load the working key from response
                 if (keyManager.loadWorkingKey(response)) {
                     Log.d(TAG, "Working key loaded successfully (sync) on attempt " + attempt);

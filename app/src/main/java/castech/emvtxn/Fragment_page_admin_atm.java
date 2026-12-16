@@ -340,7 +340,7 @@ public class Fragment_page_admin_atm extends Fragment {
                 startActivity(new android.content.Intent(AdminWifi.SETTINGS_ACTION));
                 Log.w(TAG, "Wi-Fi panel not available - opened Wi-Fi settings instead");
             } catch (android.content.ActivityNotFoundException none) {
-                Toast.makeText(getContext(), "Wi-Fi settings are not available on this terminal", Toast.LENGTH_LONG).show();
+                Notice.show(getActivity(), "Wi-Fi settings are not available on this terminal", true);
                 Log.e(TAG, "No Wi-Fi settings activity on this build");
             }
         }
@@ -357,7 +357,7 @@ public class Fragment_page_admin_atm extends Fragment {
             startActivity(new android.content.Intent(AdminNetwork.ETHERNET_SETTINGS_ACTION));
             Log.d(TAG, "Ethernet settings opened");
         } catch (android.content.ActivityNotFoundException none) {
-            Toast.makeText(getContext(), "Ethernet settings are not available on this terminal", Toast.LENGTH_LONG).show();
+            Notice.show(getActivity(), "Ethernet settings are not available on this terminal", true);
             Log.e(TAG, "No Ethernet settings activity on this build");
         }
     }
@@ -376,7 +376,7 @@ public class Fragment_page_admin_atm extends Fragment {
                 startActivity(new android.content.Intent(AdminNetwork.MOBILE_FALLBACK_ACTION));
                 Log.w(TAG, "Mobile network page not available - opened Network & internet instead");
             } catch (android.content.ActivityNotFoundException none) {
-                Toast.makeText(getContext(), "Mobile network settings are not available on this terminal", Toast.LENGTH_LONG).show();
+                Notice.show(getActivity(), "Mobile network settings are not available on this terminal", true);
                 Log.e(TAG, "No mobile network settings activity on this build");
             }
         }
@@ -467,9 +467,7 @@ public class Fragment_page_admin_atm extends Fragment {
             long remainingTime = getRemainingLockoutTime();
             long minutes = remainingTime / 60000;
             long seconds = (remainingTime % 60000) / 1000;
-            Toast.makeText(getContext(),
-                String.format("Locked out. Try again in %d:%02d", minutes, seconds),
-                Toast.LENGTH_LONG).show();
+            Notice.show(getActivity(), String.format("Locked out. Try again in %d:%02d", minutes, seconds), true);
             exitAdmin();
             return;
         }
@@ -509,22 +507,16 @@ public class Fragment_page_admin_atm extends Fragment {
                 resetFailedAttempts();
                 setContentVisible(true);
                 applyAccessLevel(tier);
-                Toast.makeText(getContext(),
-                    tier == ACCESS_SUPER ? "Super Admin access granted" : "Admin access granted",
-                    Toast.LENGTH_SHORT).show();
+                Notice.show(getActivity(), tier == ACCESS_SUPER ? "Super Admin access granted" : "Admin access granted", false);
             } else {
                 incrementFailedAttempts();
                 int remaining = MAX_FAILED_ATTEMPTS - getFailedAttempts();
                 if (remaining > 0) {
-                    Toast.makeText(getContext(),
-                        "Invalid PIN. " + remaining + " attempts remaining.",
-                        Toast.LENGTH_LONG).show();
+                    Notice.show(getActivity(), "Invalid PIN. " + remaining + " attempts remaining.", true);
                     showPinDialog(); // Show dialog again
                 } else {
                     setLockoutTime();
-                    Toast.makeText(getContext(),
-                        "Too many failed attempts. Locked for 5 minutes.",
-                        Toast.LENGTH_LONG).show();
+                    Notice.show(getActivity(), "Too many failed attempts. Locked for 5 minutes.", true);
                     exitAdmin();
                 }
             }
@@ -622,7 +614,7 @@ public class Fragment_page_admin_atm extends Fragment {
             btnReportingRetry.setVisibility(accessLevel == ACCESS_SUPER && cfg.isConfigured() ? View.VISIBLE : View.GONE);
             btnReportingRetry.setOnClickListener(v -> {
                 if (GlobalPara.mainActivity != null) GlobalPara.mainActivity.onReportingParamsChanged();
-                Toast.makeText(getContext(), "Reporting: retry requested", Toast.LENGTH_SHORT).show();
+                Notice.show(getActivity(), "Reporting: retry requested", false);
                 txvReporting.postDelayed(this::renderReportingLine, 3000);
             });
         }
@@ -857,11 +849,11 @@ public class Fragment_page_admin_atm extends Fragment {
                     }
                 }, "SaveSettings-Reinit").start();
             }
-            Toast.makeText(getContext(), "POS settings saved", Toast.LENGTH_SHORT).show();
+            Notice.show(getActivity(), "POS settings saved", false);
             Log.d(TAG, "Settings saved (POS section; host/fee/limits are CasHUB-managed)");
         } catch (Exception e) {
             Log.e(TAG, "Error saving settings: " + e.getMessage());
-            Toast.makeText(getContext(), "Error saving settings", Toast.LENGTH_SHORT).show();
+            Notice.show(getActivity(), "Error saving settings", false);
         }
     }
 
@@ -1013,7 +1005,7 @@ public class Fragment_page_admin_atm extends Fragment {
     /** Super only (greyed for Normal in applyAccessLevel). Clears journal rows of CLOSED batches; the open batch is never touched. */
     private void clearClosedBatches() {
         if (accessLevel != ACCESS_SUPER) {
-            Toast.makeText(getContext(), "Super Admin only", Toast.LENGTH_SHORT).show();
+            Notice.show(getActivity(), "Super Admin only", false);
             return;
         }
         new AlertDialog.Builder(getContext())
@@ -1028,11 +1020,12 @@ public class Fragment_page_admin_atm extends Fragment {
                         // RPT-02: -1 = refused, a closed batch still holds rows not yet sent to MyView
                         msg = n < 0 ? "Not cleared: unsent reporting rows in closed batches" : n + " row(s) cleared";
                     } catch (Throwable t) {
-                        msg = "Clear failed: " + t.getMessage();
+                        Log.e(TAG, "History clear failed: " + t.getMessage());
+                        msg = "Clear failed.";
                     }
                     final String m = msg;
                     if (getActivity() != null) getActivity().runOnUiThread(() -> {
-                        Toast.makeText(getContext(), m, Toast.LENGTH_SHORT).show();
+                        Notice.show(getActivity(), m, false);
                         updateHistoryStats();
                     });
                 }, "ClearHistory").start();
@@ -1153,7 +1146,7 @@ public class Fragment_page_admin_atm extends Fragment {
             getActivity().runOnUiThread(() -> {
                 txvHostStatus.setText("Status: Error - " + error);
                 txvHostStatus.setTextColor(0xFFFF0000);
-                Toast.makeText(getContext(), "Key download failed: " + error, Toast.LENGTH_LONG).show();
+                Notice.show(getActivity(), "Key download failed. Details are in the status line.", true);
             });
         }
     }
@@ -1161,8 +1154,7 @@ public class Fragment_page_admin_atm extends Fragment {
     private void requestNewWorkingKey() {
         String terminalId = GlobalPara.atmTerminalId == null ? "" : GlobalPara.atmTerminalId.trim();
         if (terminalId.isEmpty() || GlobalPara.atmHostAddress == null || GlobalPara.atmHostAddress.trim().isEmpty()) {
-            Toast.makeText(getContext(), "Terminal not configured — push host parameters from CasHUB first",
-                    Toast.LENGTH_LONG).show();
+            Notice.show(getActivity(), "Terminal not configured. Push the host parameters from CasHUB first.", true);
             return;
         }
         txvHostStatus.setText("Status: Initializing...");
@@ -1252,7 +1244,7 @@ public class Fragment_page_admin_atm extends Fragment {
     // ==================== Diagnostics ====================
 
     private void testPrinter() {
-        Toast.makeText(getContext(), "Testing printer...", Toast.LENGTH_SHORT).show();
+        Notice.show(getActivity(), "Testing printer...", false);
 
         if (mainActivity != null) {
             try {
@@ -1281,23 +1273,23 @@ public class Fragment_page_admin_atm extends Fragment {
                         "================================\n" +
                         "\n\n\n";
                     printer.printf(test);
-                    Toast.makeText(getContext(), "Printer test successful", Toast.LENGTH_SHORT).show();
+                    Notice.show(getActivity(), "Printer test successful", false);
                 } else {
-                    Toast.makeText(getContext(), "Printer not available", Toast.LENGTH_SHORT).show();
+                    Notice.show(getActivity(), "Printer not available", false);
                 }
             } catch (Exception e) {
                 Log.e(TAG, "Printer test error: " + e.getMessage());
-                Toast.makeText(getContext(), "Printer error: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+                Notice.show(getActivity(), "Printer error. Check the paper and try again.", false);
             }
         }
     }
 
     private void testCardReader() {
         // Repurposed as "EMV Diagnostics" button - scans keys and tests EMV cryptogram config
-        Toast.makeText(getContext(), "Running EMV Diagnostics...", Toast.LENGTH_SHORT).show();
+        Notice.show(getActivity(), "Running EMV Diagnostics...", false);
 
         if (mainActivity == null) {
-            Toast.makeText(getContext(), "Error: Activity not available", Toast.LENGTH_SHORT).show();
+            Notice.show(getActivity(), "Error: Activity not available", false);
             return;
         }
 
@@ -1463,7 +1455,7 @@ public class Fragment_page_admin_atm extends Fragment {
     private void retryReversal(AtmHostService hostService,
                                castech.emvtxn.atm.host.ReversalPersistenceManager.PendingReversal rec) {
         if (hostService.isTransactionInProgress()) {
-            Toast.makeText(getContext(), "Transaction in progress — try again shortly", Toast.LENGTH_SHORT).show();
+            Notice.show(getActivity(), "Transaction in progress. Try again shortly.", false);
             return;
         }
         txvReversalStatus.setText("Retrying reversal seq " + rec.getSequenceNumber() + "…");
@@ -1480,7 +1472,7 @@ public class Fragment_page_admin_atm extends Fragment {
                                  final castech.emvtxn.atm.host.ReversalPersistenceManager.PendingReversal rec) {
         if (accessLevel != ACCESS_SUPER) {
             Log.w(TAG, "resolveReversal refused — Super Admin only (tier=" + accessLevel + ")");
-            Toast.makeText(getContext(), "Super Admin only", Toast.LENGTH_SHORT).show();
+            Notice.show(getActivity(), "Super Admin only", false);
             return;
         }
         final EditText input = new EditText(getContext());
@@ -1497,12 +1489,11 @@ public class Fragment_page_admin_atm extends Fragment {
             .setPositiveButton("Resolve", (dialog, which) -> {
                 String reason = input.getText() == null ? "" : input.getText().toString().trim();
                 if (reason.length() < 4) {
-                    Toast.makeText(getContext(), "A reason is required", Toast.LENGTH_SHORT).show();
+                    Notice.show(getActivity(), "A reason is required", false);
                     return;
                 }
                 boolean ok = hostService.resolveReversal(rec.getTransactionId(), reason, "super-admin");
-                Toast.makeText(getContext(), ok ? castech.emvtxn.atm.host.ReversalGatePolicy.ADMIN_RESOLVED : "Record not found",
-                        Toast.LENGTH_SHORT).show();
+                Notice.show(getActivity(), ok ? castech.emvtxn.atm.host.ReversalGatePolicy.ADMIN_RESOLVED : "Record not found", false);
                 updateReversalStatus();
             })
             .setNegativeButton("Cancel", null)
@@ -1515,13 +1506,13 @@ public class Fragment_page_admin_atm extends Fragment {
     private void processPendingReversals() {
         AtmHostService hostService = (mainActivity != null) ? mainActivity.getAtmHostService() : null;
         if (hostService == null || !hostService.isInitialized()) {
-            Toast.makeText(getContext(), "Host service not initialized", Toast.LENGTH_SHORT).show();
+            Notice.show(getActivity(), "Host service not initialized", false);
             return;
         }
 
         int pendingCount = hostService.getPendingReversalCount();
         if (pendingCount == 0) {
-            Toast.makeText(getContext(), "No pending reversals", Toast.LENGTH_SHORT).show();
+            Notice.show(getActivity(), "No pending reversals", false);
             return;
         }
 
@@ -1562,7 +1553,7 @@ public class Fragment_page_admin_atm extends Fragment {
                         updateReversalStatus();
                         String message = successCount + " succeeded, " + failCount + " failed";
                         if (!failures.isEmpty()) message += "\n" + String.join("\n", failures);
-                        Toast.makeText(getContext(), "Reversal processing: " + message, Toast.LENGTH_LONG).show();
+                        Notice.show(getActivity(), "Reversal processing: " + message, true);
                     });
                 }
             }
@@ -1634,17 +1625,17 @@ public class Fragment_page_admin_atm extends Fragment {
                         }
 
                         Log.d(TAG, "Kiosk settings applied: mode=" + kioskEnabled);
-                        Toast.makeText(getContext(), "Kiosk settings applied", Toast.LENGTH_SHORT).show();
+                        Notice.show(getActivity(), "Kiosk settings applied", false);
                     } catch (Exception e) {
                         Log.e(TAG, "Error applying kiosk settings: " + e.getMessage());
-                        Toast.makeText(getContext(), "Error: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                        Notice.show(getActivity(), "Kiosk settings could not be applied.", true);
                     }
                 } else {
                     Log.d(TAG, "Kiosk settings saved (emulator - not applied to hardware)");
-                    Toast.makeText(getContext(), "Settings saved (emulator mode)", Toast.LENGTH_SHORT).show();
+                    Notice.show(getActivity(), "Settings saved (emulator mode)", false);
                 }
             } else {
-                Toast.makeText(getContext(), "Invalid PIN", Toast.LENGTH_SHORT).show();
+                Notice.show(getActivity(), "Invalid PIN", false);
                 // Revert switches
                 if (switchKioskMode != null) switchKioskMode.setChecked(GlobalPara.atmKioskMode);
                 if (switchAutoStart != null) switchAutoStart.setChecked(GlobalPara.atmAutoStartOnBoot);

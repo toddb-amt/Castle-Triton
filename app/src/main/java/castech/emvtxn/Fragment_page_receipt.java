@@ -517,17 +517,15 @@ public class Fragment_page_receipt extends Fragment {
                                     } else if (GlobalPara.atmPrinterOutOfPaper) {
                                         // Out of paper: the receipt shown on screen IS the
                                         // receipt. Retrying will not help, so say so plainly.
-                                        btnPrintReceipt.setText("Out of Paper — Receipt On Screen");
+                                        btnPrintReceipt.setText("Out of Paper: Receipt On Screen");
                                     } else {
-                                        btnPrintReceipt.setText("Print Failed — Tap to Retry");
+                                        btnPrintReceipt.setText("Print Failed: Tap to Retry");
                                     }
                                     btnPrintReceipt.setEnabled(true);
                                 }
                                 if (!printSuccess && GlobalPara.atmPrinterOutOfPaper
                                         && getContext() != null) {
-                                    Toast.makeText(getContext(),
-                                            "Out of paper — your receipt is shown on screen. Please note your transaction details.",
-                                            Toast.LENGTH_LONG).show();
+                                    Notice.show(getActivity(), "Out of paper. Your receipt is shown on screen. Please note your transaction details.", true);
                                 }
                             }
                         });
@@ -539,7 +537,7 @@ public class Fragment_page_receipt extends Fragment {
                             @Override
                             public void run() {
                                 if (btnPrintReceipt != null) {
-                                    btnPrintReceipt.setText("Print Failed — Tap to Retry");
+                                    btnPrintReceipt.setText("Print Failed: Tap to Retry");
                                     btnPrintReceipt.setEnabled(true);
                                 }
                             }

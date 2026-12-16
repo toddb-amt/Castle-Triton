@@ -195,10 +195,8 @@ public class MainActivity extends AppCompatActivity {
      */
     private String atmHostServiceConfigSignature = null;
 
-    // Key-renewal retry chain (boot/network race): see onRenewalFailed.
-    private static final long KEY_RENEWAL_RETRY_INITIAL_MS = 15_000L;
-    private static final long KEY_RENEWAL_RETRY_MAX_MS = 300_000L;
-    private volatile long keyRenewalRetryDelayMs = KEY_RENEWAL_RETRY_INITIAL_MS;
+    // Key-renewal retry chain (boot/network race): see onRenewalFailed. The wait itself is
+    // KeyRequestBackoff.SHARED (HOST-17).
     private volatile boolean keyRenewalRetryScheduled = false;
 
     /** Signature of the host settings that matter for service construction. */
@@ -675,6 +673,7 @@ public class MainActivity extends AppCompatActivity {
             if (img == null) return;
 
             boolean wifi = false, cell = false, ethernet = false;
+            int networkRssi = castech.emvtxn.net.SignalLevels.UNSPECIFIED;
             android.net.ConnectivityManager cm =
                     (android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
             if (cm != null) {
@@ -684,6 +683,10 @@ public class MainActivity extends AppCompatActivity {
                     ethernet = caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET);
                     wifi = caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI);
                     cell = caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR);
+                    // Needs no Location, unlike WifiInfo (redacted when Location is off: 0 bars)
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                        networkRssi = caps.getSignalStrength();
+                    }
                 }
             }
 
@@ -693,7 +696,7 @@ public class MainActivity extends AppCompatActivity {
                 // Ethernet the default network whenever it is up.
                 res = R.drawable.ic_ethernet; level = 0;
             } else if (wifi) {
-                res = R.drawable.ic_wifi_level; level = wifiSignalLevel();
+                res = R.drawable.ic_wifi_level; level = wifiSignalLevel(networkRssi);
             } else if (cell) {
                 res = R.drawable.ic_cell_level; level = cellSignalLevel();
             } else {
@@ -709,17 +712,21 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    /** WiFi RSSI → 0-4 bars (0 when off/disconnected). */
-    private int wifiSignalLevel() {
+    /**
+     * WiFi bars 0-4: the network's own signal strength first (no Location needed), WifiInfo
+     * only as the fallback (redacted when Location is off, which read as 0 bars).
+     */
+    private int wifiSignalLevel(int networkRssi) {
+        if (networkRssi != castech.emvtxn.net.SignalLevels.UNSPECIFIED) {
+            return castech.emvtxn.net.SignalLevels.pickWifiBars(networkRssi, false, 0);
+        }
         try {
             android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager)
                     getApplicationContext().getSystemService(WIFI_SERVICE);
             if (wm != null && wm.isWifiEnabled()) {
                 android.net.wifi.WifiInfo info = wm.getConnectionInfo();
-                if (info != null && info.getNetworkId() != -1) {
-                    return Math.max(0, Math.min(4,
-                            android.net.wifi.WifiManager.calculateSignalLevel(info.getRssi(), 5)));
-                }
+                boolean usable = info != null && info.getNetworkId() != -1;
+                return castech.emvtxn.net.SignalLevels.pickWifiBars(networkRssi, usable, usable ? info.getRssi() : 0);
             }
         } catch (Throwable ignore) {}
         return 0;
@@ -1266,6 +1273,8 @@ public class MainActivity extends AppCompatActivity {
      */
     /** Cached hardware serial — the CtSystem binder read is done once. */
     private String cachedHardwareSerial = null;
+    /** EMV-02: after a failed read, don't re-create CtSystem on every config load; retry after a minute. */
+    private long hardwareSerialRetryAtMs = 0L;
 
     /**
      * Reads the Castle hardware serial number via the CTOS SDK (CtSystem).
@@ -1275,6 +1284,7 @@ public class MainActivity extends AppCompatActivity {
      */
     public String getHardwareSerialNumber() {
         if (cachedHardwareSerial != null) return cachedHardwareSerial;
+        if (android.os.SystemClock.elapsedRealtime() < hardwareSerialRetryAtMs) return "";
         try {
             CTOS.CtSystem sys = new CTOS.CtSystem();
             if (!sys.isReady()) {
@@ -1301,10 +1311,12 @@ public class MainActivity extends AppCompatActivity {
                 Log.d(TAG, "Hardware (factory) serial: " + sn);
             } else {
                 Log.w(TAG, "CtSystem factory SN empty");
+                hardwareSerialRetryAtMs = android.os.SystemClock.elapsedRealtime() + 60_000L;
             }
             return sn;
         } catch (Throwable t) {
             Log.w(TAG, "CtSystem serial read unavailable: " + t.getMessage());
+            hardwareSerialRetryAtMs = android.os.SystemClock.elapsedRealtime() + 60_000L;
             return "";
         }
     }
@@ -1433,6 +1445,72 @@ public class MainActivity extends AppCompatActivity {
         });
     }
 
+    /**
+     * HOST-16: a CasHUB push changed the host block (host, port, terminal ID, processor, TLS,
+     * protocol). Rebuild the host service so the new values are used now, not after a restart.
+     * The rebuild clears the old key and asks for a new one under the new terminal ID. Waits in
+     * 5 s steps while a customer, a register sale, a host transaction or a batch close is using
+     * the terminal, or someone is off the idle screen. Main thread.
+     */
+    public void onHostParamsMaybeChanged() {
+        runOnUiThread(() -> {
+            if (hostRebuildPending) return;   // one wait loop per terminal; it re-reads the settings
+            hostRebuildPending = true;
+            rebuildHostServiceIfChanged(0);
+        });
+    }
+
+    /** HOST-16: a rebuild wait loop is running (main thread only). */
+    private boolean hostRebuildPending = false;
+
+    private static final long HOST_REBUILD_RECHECK_MS = 5_000L;
+
+    private void rebuildHostServiceIfChanged(final int deferrals) {
+        String running;
+        synchronized (atmHostLock) {
+            running = (atmHostService != null && atmHostService.isInitialized()) ? atmHostServiceConfigSignature : null;
+        }
+        if (GlobalPara.atmHostAddress == null || GlobalPara.atmHostAddress.isEmpty()) {
+            hostRebuildPending = false;
+            return;
+        }
+        if (!castech.emvtxn.atm.host.HostReinitPolicy.hostBlockChanged(running, currentHostConfigSignature())) {
+            if (deferrals == 0) Log.d(TAG, "CasHUB push: host settings unchanged, host service kept");
+            hostRebuildPending = false;
+            return;
+        }
+        AtmHostService svc = atmHostService;
+        boolean wait = castech.emvtxn.atm.host.HostReinitPolicy.mustWait(
+                GlobalPara.atmTransactionInProgress,
+                svc != null && svc.isTransactionInProgress(),
+                castech.emvtxn.pos.PosTransactionObserver.isArmed(),
+                svc != null && svc.isBatchCloseInProgress(),
+                svc != null && svc.isKeyDownloadInProgress(),
+                svc != null && svc.isReversalDrainRunning(),
+                GlobalPara.terminalAtRestingPage);
+        if (wait) {
+            if (deferrals % 12 == 0) {
+                Log.w(TAG, "CasHUB push changed the host settings; terminal busy, rebuilding the host service when idle");
+            }
+            statusHandler.postDelayed(() -> rebuildHostServiceIfChanged(deferrals + 1), HOST_REBUILD_RECHECK_MS);
+            return;
+        }
+        Log.w(TAG, "CasHUB push changed the host settings (tid=" + GlobalPara.atmTerminalId
+                + " processor=" + GlobalPara.atmProcessorType + "): rebuilding the host service");
+        hostRebuildPending = false;
+        castech.emvtxn.atm.host.KeyRequestBackoff.SHARED.reset();   // a new terminal ID deserves a fresh try
+        // An old-ID retry already scheduled must not hold the new ID's next retry for up to
+        // 5 minutes (review M5): let a failure of the new start-up download schedule its own.
+        keyRenewalRetryScheduled = false;
+        new Thread(() -> {
+            try {
+                initializeAtmHostService();
+            } catch (Throwable t) {
+                Log.e(TAG, "Host service rebuild after CasHUB push failed: " + t.getMessage());
+            }
+        }, "HostRebuild").start();
+    }
+
     /** 20 × 3 s: how long a live POS-settings change waits for an in-flight register transaction. */
     private static final int POS_RESTART_MAX_DEFERRALS = 20;
 
@@ -1490,7 +1568,6 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public void onRenewalSuccess(final String keyStatus) {
                 Log.d(TAG, "Startup key renewal success: " + keyStatus);
-                keyRenewalRetryDelayMs = KEY_RENEWAL_RETRY_INITIAL_MS;  // reset backoff
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
@@ -1511,12 +1588,13 @@ public class MainActivity extends AppCompatActivity {
                 // restarted the app, and every customer hit "Terminal starting
                 // up" -> "Not started, try again later". Exponential backoff,
                 // 15s -> 5min cap, unbounded; the download choke point coalesces
-                // any overlap with gate-triggered kicks.
+                // any overlap with gate-triggered kicks. HOST-17: the wait is the shared
+                // KeyRequestBackoff (5 min at once when the host issued no key), so this
+                // chain is the only thing that keeps asking while the key is missing.
                 if (!keyRenewalRetryScheduled) {
                     keyRenewalRetryScheduled = true;
-                    final long delay = keyRenewalRetryDelayMs;
-                    keyRenewalRetryDelayMs = Math.min(keyRenewalRetryDelayMs * 2,
-                            KEY_RENEWAL_RETRY_MAX_MS);
+                    final long delay = Math.max(castech.emvtxn.atm.host.KeyRequestBackoff.INITIAL_MS,
+                            castech.emvtxn.atm.host.KeyRequestBackoff.SHARED.waitMs(System.currentTimeMillis()));
                     Log.w(TAG, "Scheduling key renewal retry in " + (delay / 1000) + "s");
                     new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
                             new Runnable() {
@@ -1526,7 +1604,6 @@ public class MainActivity extends AppCompatActivity {
                                     if (atmHostService != null
                                             && atmHostService.hasValidWorkingKey()) {
                                         Log.d(TAG, "Key renewal retry: key already present — done");
-                                        keyRenewalRetryDelayMs = KEY_RENEWAL_RETRY_INITIAL_MS;
                                         return;
                                     }
                                     performStartupKeyRenewal();
@@ -1544,9 +1621,7 @@ public class MainActivity extends AppCompatActivity {
                             Log.d(TAG, "Working key arrived after startup-renewal failure — no warning shown");
                             return;
                         }
-                        android.widget.Toast.makeText(MainActivity.this,
-                            "Warning: Working key not available — transactions may fail",
-                            android.widget.Toast.LENGTH_LONG).show();
+                        Notice.show(MainActivity.this, "Working key not loaded yet. Transactions will wait for it.", true);
                     }
                 }, 10000);
             }
@@ -1621,9 +1696,7 @@ public class MainActivity extends AppCompatActivity {
                     runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
-                            android.widget.Toast.makeText(MainActivity.this,
-                                failCount + " pending reversal(s) failed - check Admin screen",
-                                android.widget.Toast.LENGTH_LONG).show();
+                            Notice.show(MainActivity.this, failCount + " pending reversal(s) failed. Check the Admin screen.", true);
                         }
                     });
                 }
@@ -1797,8 +1870,7 @@ public class MainActivity extends AppCompatActivity {
         // The printer shares the single-threaded SDK with the EMV flow — never while a
         // transaction is running (review #13).
         if (GlobalPara.atmTransactionInProgress) {
-            android.widget.Toast.makeText(this, "Transaction in progress — try again in a moment",
-                    android.widget.Toast.LENGTH_SHORT).show();
+            Notice.show(this, "Transaction in progress. Try again in a moment.", false);
             return;
         }
         // BATCH-01 (6.2.27): once a batch has been closed, ask which one (the morning clerk prints yesterday's)
@@ -1873,8 +1945,7 @@ public class MainActivity extends AppCompatActivity {
      */
     public void showReprintReceiptPicker() {
         if (GlobalPara.atmTransactionInProgress) {
-            android.widget.Toast.makeText(this, "Transaction in progress — try again in a moment",
-                    android.widget.Toast.LENGTH_SHORT).show();
+            Notice.show(this, "Transaction in progress. Try again in a moment.", false);
             return;
         }
         new Thread(() -> {
@@ -1894,8 +1965,7 @@ public class MainActivity extends AppCompatActivity {
             runOnUiThread(() -> {
                 if (isFinishing()) return;
                 if (rows.isEmpty()) {
-                    android.widget.Toast.makeText(MainActivity.this, "No receipts to reprint",
-                            android.widget.Toast.LENGTH_SHORT).show();
+                    Notice.show(MainActivity.this, "No receipts to reprint", false);
                     return;
                 }
                 android.widget.ArrayAdapter<castech.emvtxn.atm.TransactionLog> adapter =
@@ -1946,7 +2016,7 @@ public class MainActivity extends AppCompatActivity {
                     outcome = "Printer not available";
                 } else if (printer.isOutOfPaper()) {
                     GlobalPara.atmPrinterOutOfPaper = true;
-                    outcome = "Out of paper — nothing printed";
+                    outcome = "Out of paper. Nothing printed.";
                 } else {
                     GlobalPara.atmPrinterOutOfPaper = false;
                     printer.printf(text);   // self-contained: initPage + drawText + printPage
@@ -1955,10 +2025,10 @@ public class MainActivity extends AppCompatActivity {
                 }
             } catch (Exception e) {
                 Log.e(TAG, "duplicate receipt print failed: " + e.getMessage());
-                outcome = "Print failed: " + e.getMessage();
+                outcome = "Print failed. Check the printer and try again.";
             }
             final String msg = outcome;
-            runOnUiThread(() -> android.widget.Toast.makeText(MainActivity.this, msg, android.widget.Toast.LENGTH_LONG).show());
+            runOnUiThread(() -> Notice.show(MainActivity.this, msg, true));
         }, "ReprintPrint").start();
     }
 
@@ -2446,7 +2516,7 @@ public class MainActivity extends AppCompatActivity {
                         if (!emvConfigurationLoaded) {
                             try {
                                 Log.d(TAG, ">>> v2.14: Loading emvcl_config.xml...");
-                                InputStream xmlStream = getApplicationContext().getAssets().open("emvcl_config.xml");
+                                InputStream xmlStream = openKernelConfig("emvcl_config.xml");
                                 emvcl.setConfiguration(xmlStream);
                                 Log.d(TAG, ">>> v2.14: EMVCL setConfiguration done");
                             } catch (Exception e) {
@@ -3197,53 +3267,54 @@ public class MainActivity extends AppCompatActivity {
         // The transaction page auto-starts in kiosk mode, so rather than dead-end on
         // "please wait", poll until ready and then proceed automatically (bounded).
         if (!isTransactionReady()) {
-            if (txnReadyRetryCount < TXN_READY_MAX_RETRIES) {
-                // KEY-03: a running key download is waited out, not counted against the
-                // retry budget; one 88 on a busy MUX can outlast the whole budget, and the
-                // customer was told "not ready" while the key they needed was arriving.
-                // BATCH-01: an automatic batch close is waited out the same way.
-                if (atmHostService == null || (!atmHostService.isKeyDownloadInProgress()
-                        && !atmHostService.isBatchCloseInProgress())) {
-                    txnReadyRetryCount++;
-                }
-                Log.w(TAG, "Transaction not ready — waiting for key download (attempt "
-                        + txnReadyRetryCount + "/" + TXN_READY_MAX_RETRIES
-                        + ", hostReady=" + isAtmHostServiceReady()
-                        + ", workingKey=" + (atmHostService != null && atmHostService.hasWorkingKeys()) + ")");
+            // HOST-17: one key request per customer at most (and only when the shared back-off
+            // allows it), give up after a minute unless a download or batch close is really
+            // running (KEY-03), hard cap 3 minutes. Before 6.2.30 every 1.5 s check that found
+            // no download running started a new Type 88 (44 in 41 minutes on the bench).
+            long now = System.currentTimeMillis();
+            // A gap longer than a few checks means this customer left and a new one started.
+            if (now - txnReadyLastCheckMs > 4 * TXN_READY_RETRY_INTERVAL_MS) txnReadyGateStartMs = 0L;
+            txnReadyLastCheckMs = now;
+            if (txnReadyGateStartMs == 0L) {
+                txnReadyGateStartMs = now;
+                txnReadyKicked = false;
+            }
+            AtmHostService svc = atmHostService;
+            boolean hostUp = svc != null && svc.isInitialized();
+            boolean busy = hostUp && (svc.isKeyDownloadInProgress() || svc.isBatchCloseInProgress());
+            boolean keyMissing = hostUp && !svc.hasValidWorkingKey();
+            castech.emvtxn.atm.host.ReadinessGatePolicy.Action action =
+                    castech.emvtxn.atm.host.ReadinessGatePolicy.decide(now, txnReadyGateStartMs, txnReadyKicked,
+                            keyMissing, busy, castech.emvtxn.atm.host.KeyRequestBackoff.SHARED.mayRequest(now));
 
-                // ACTIVELY kick the key download rather than only polling for it.
-                // After a midnight reboot the boot-time download fails (WiFi not up
-                // yet) and, without this, the gate polled for a key NOBODY was
-                // fetching and dead-ended at "not ready, try again". Kicking here
-                // means a customer's button press starts the fetch the moment it's
-                // possible; guarded so a 120s in-flight download isn't piled on,
-                // and the service-level skip/coalesce dedupes everything else.
-                // BATCH-01 review I2: never beside an automatic batch close's 87 either.
-                if (atmHostService != null && atmHostService.isInitialized()
-                        && !atmHostService.hasValidWorkingKey()
-                        && castech.emvtxn.atm.host.KeyRenewalPolicy.mayStartDownload(
-                                atmHostService.isKeyDownloadInProgress(), atmHostService.isBatchCloseInProgress())) {
-                    Log.w(TAG, "Readiness gate: no working key and no download running — kicking renewal");
-                    performStartupKeyRenewal();
-                }
-
-                ui_ShowMsg("Terminal starting up —\nplease wait...");
-                new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
-                    @Override
-                    public void run() {
-                        btnTransaction_Click(view);
-                    }
-                }, TXN_READY_RETRY_INTERVAL_MS);
+            if (action == castech.emvtxn.atm.host.ReadinessGatePolicy.Action.GIVE_UP) {
+                Log.e(TAG, "Transaction blocked: terminal still not ready after "
+                        + ((now - txnReadyGateStartMs) / 1000) + "s (hostReady=" + hostUp
+                        + ", workingKey=" + (hostUp && svc.hasWorkingKeys()) + ")");
+                txnReadyGateStartMs = 0L;
+                ui_ShowMsg("Terminal not ready.\nCALL SUPPORT.");
                 return 0;
             }
-            // Gave up after the retry window — surface a clear message, don't proceed.
-            Log.e(TAG, "Transaction blocked — terminal still not ready after "
-                    + TXN_READY_MAX_RETRIES + " retries");
-            txnReadyRetryCount = 0;
-            ui_ShowMsg("Terminal not ready —\nplease try again shortly");
+            if (action == castech.emvtxn.atm.host.ReadinessGatePolicy.Action.KICK_AND_WAIT) {
+                txnReadyKicked = true;
+                Log.w(TAG, "Readiness gate: no working key and no download running, asking for a key once");
+                performStartupKeyRenewal();
+            }
+            if ((now - txnReadyGateStartMs) % 15_000L < TXN_READY_RETRY_INTERVAL_MS) {
+                Log.w(TAG, "Transaction not ready, waiting " + ((now - txnReadyGateStartMs) / 1000)
+                        + "s (hostReady=" + hostUp + ", workingKey=" + (hostUp && svc.hasWorkingKeys())
+                        + ", busy=" + busy + ", asked=" + txnReadyKicked + ")");
+            }
+            ui_ShowMsg("Terminal starting up.\nPlease wait...");
+            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    btnTransaction_Click(view);
+                }
+            }, TXN_READY_RETRY_INTERVAL_MS);
             return 0;
         }
-        txnReadyRetryCount = 0;  // ready — reset for next time
+        txnReadyGateStartMs = 0L;  // ready: the next customer starts a fresh gate
 
         ui_ShowMsg("Starting transaction...\n");
 
@@ -3256,7 +3327,7 @@ public class MainActivity extends AppCompatActivity {
         // backstop for the flag and the thread ever disagreeing.
         if (threadTxn != null && threadTxn.isAlive()) {
             Log.w(TAG, "Previous transaction thread still running — refusing to start another");
-            ui_ShowMsg("Please wait —\nfinishing previous transaction\n");
+            ui_ShowMsg("Please wait.\nFinishing previous transaction.\n");
             return 0;
         }
 
@@ -3421,7 +3492,7 @@ public class MainActivity extends AppCompatActivity {
                             // ALWAYS reload config after initialize() - emvcl.initialize() clears config state
                             Log.d(TAG, "v6.0-PERF: Loading EMVCL config (required after initialize)");
                             try {
-                                InputStream xmlStream = getApplicationContext().getAssets().open("emvcl_config.xml");
+                                InputStream xmlStream = openKernelConfig("emvcl_config.xml");
                                 emvcl.setConfiguration(xmlStream);
                             } catch (Exception ce) {
                                 Log.e(TAG, "Error loading EMVCL config: " + ce.getMessage());
@@ -3517,12 +3588,16 @@ public class MainActivity extends AppCompatActivity {
                     amount = Converter.hexString2ByteArray(tempAmount);
                     System.arraycopy(amount, 0, actData.transactionData, 3, 6);
 
-                    // Transaction Type (9C): 00=Purchase, 01=Cash (ATM), 09=Cashback, 20=Refund, 30=Balance Inquiry
-                    // EMV Book 4: 0x01 is Cash/ATM Withdrawal, NOT 0x30 (which is Balance Inquiry)
+                    // Transaction Type (9C) = first two digits of the ISO processing code: 00 Purchase,
+                    // 01 Cash (ATM), 09 Cashback, 20 Refund, 31 Balance Inquiry
                     byte tempData[];
                     if (GlobalPara.atmMode) {
-                        tempData = Converter.hexString2ByteArray("9F03060000000000009C0101DF9F04020101DF9F05020101"); // 9C=01 (Cash/ATM)
-                        Log.d(TAG, "ATM MODE: Setting Transaction Type 9C=0x01 (Cash/ATM Withdrawal) for ARQC");
+                        // EMV-03: 9C matches DE3 (01 withdrawal, 31 balance inquiry), as on chip.
+                        tempData = Converter.hexString2ByteArray(castech.emvtxn.atm.host.AtmTerminalProfile
+                                .contactlessTransactionData(GlobalPara.atmBalanceInquiryMode));
+                        Log.d(TAG, "ATM MODE (CL): Transaction Type 9C=0x"
+                                + castech.emvtxn.atm.host.AtmTerminalProfile.transactionType(GlobalPara.atmBalanceInquiryMode)
+                                + (GlobalPara.atmBalanceInquiryMode ? " (Balance Inquiry)" : " (Cash Withdrawal)"));
                     } else {
                         tempData = Converter.hexString2ByteArray("9F03060000000000009C0100DF9F04020101DF9F05020101"); // 9C=00 (Purchase)
                     }
@@ -5458,7 +5533,7 @@ public class MainActivity extends AppCompatActivity {
             ui_ShowMsg("Starting thread...\n");
             Log.d(TAG, "About to call threadTxn.start()");
             threadTxn.start();
-            Log.e(TAG, "threadTxn.start() returned");
+            Log.d(TAG, "threadTxn.start() returned");
 
             // Give thread a moment to start and show any crash
             try {
@@ -5470,7 +5545,7 @@ public class MainActivity extends AppCompatActivity {
             // Check if thread is still alive
             if (threadTxn.isAlive()) {
                 ui_ShowMsg("Thread running OK\n");
-                Log.e(TAG, "Thread is alive after 500ms");
+                Log.d(TAG, "Thread is alive after 500ms");
             } else {
                 ui_ShowMsg("Thread DIED!\n");
                 Log.e(TAG, "Thread is NOT alive after 500ms - it crashed!");
@@ -6200,7 +6275,7 @@ public class MainActivity extends AppCompatActivity {
             int remaining = PIN_MAX_ATTEMPTS - attempt + 1;
             Log.w(TAG, "ATM HOST (" + pathTag + "): Incorrect PIN — re-prompting ("
                     + remaining + " attempt(s) remaining)");
-            ui_ShowMsg("Incorrect PIN — please try again\n(" + remaining + " attempt(s) remaining)");
+            ui_ShowMsg("Incorrect PIN. Please try again.\n(" + remaining + " attempt(s) remaining)");
             MyUtility.sleep(1500);
 
             boolean pinOK = requestATMPin();
@@ -6225,9 +6300,12 @@ public class MainActivity extends AppCompatActivity {
     // ~50-57s for a Type 88 and can retry once (see ProcessorConfig.forEfx), so the
     // customer hit "Terminal starting up" and the transaction dead-ended even though
     // the key landed moments later. Sized to outlast a slow download plus one retry.
-    private static final int TXN_READY_MAX_RETRIES = 100;
     private static final long TXN_READY_RETRY_INTERVAL_MS = 1500;
-    private int txnReadyRetryCount = 0;
+    /** HOST-17: when the current customer first met the readiness gate; 0 when not waiting. */
+    private long txnReadyGateStartMs = 0L;
+    /** HOST-17: a key request was already started for the current customer. */
+    private boolean txnReadyKicked = false;
+    private long txnReadyLastCheckMs = 0L;
 
     /**
      * True when the terminal is ready to take a transaction.
@@ -8676,6 +8754,29 @@ public class MainActivity extends AppCompatActivity {
 
     }
 
+    private final Runnable hideNoticeTask = () -> {
+        android.view.View v = findViewById(R.id.txvNotice);
+        if (v != null) v.setVisibility(android.view.View.GONE);
+    };
+
+    /**
+     * UI-01: shows a short message in the bar at the top of the screen for {@code durationMs}.
+     * A new message replaces the one showing; a tap hides it. Any thread. See {@link Notice}.
+     */
+    public void showNotice(final String message, final long durationMs) {
+        Log.i(TAG, "Notice: " + message);
+        runOnUiThread(() -> {
+            TextView v = findViewById(R.id.txvNotice);
+            if (v == null) return;
+            statusHandler.removeCallbacks(hideNoticeTask);
+            v.setText(message);
+            v.setOnClickListener(x -> hideNoticeTask.run());
+            v.setVisibility(View.VISIBLE);
+            v.bringToFront();
+            statusHandler.postDelayed(hideNoticeTask, durationMs);
+        });
+    }
+
     public void ui_ShowMsg(final String msg) {
         runOnUiThread(new Runnable() {
                           @Override
@@ -9432,7 +9533,8 @@ public class MainActivity extends AppCompatActivity {
         tagData.kernelId[0] = 3;
         tagData.kernelIdLen = 1;
         tagData.transactionType = 0;
-        tagData.tagData = Converter.hexString2ByteArray("9F6604A00040009F3501009F33030008C89F40056F000020019F090201059F1A0208405F2A020840DF0006000000003000DF0106000000002200DF02060000000027009F1B04000007D4DF2501FFDF8F4B0100DF050101DF210101DF220101DF290101DF240101DF23819B0531026826201FDF2501FFDF8F4B0100DF0001FFDF0106000000003001DF02060000000030010831026826120000031FDF2501FFDF8F4B0100DF0001FFDF0106000000001501DF02060000000010010531026826121FDF2501FFDF8F4B0100DF0001FFDF0106000000001501DF02060000000025010531026826001FDF2501FFDF8F4B0100DF0001FFDF0106000000002001DF0206000000001501DF8F4E20FFC31DDF3000DF3100DF3200DF3300DF3400DF3500DF3600DF3700DF38005A00");
+        // EMV-02: same ATM profile as emvcl_config.xml (9F35 14, 9F40 8800F0F001)
+        tagData.tagData = Converter.hexString2ByteArray("9F6604A00040009F3501149F33030008C89F40058800F0F0019F090201059F1A0208405F2A020840DF0006000000003000DF0106000000002200DF02060000000027009F1B04000007D4DF2501FFDF8F4B0100DF050101DF210101DF220101DF290101DF240101DF23819B0531026826201FDF2501FFDF8F4B0100DF0001FFDF0106000000003001DF02060000000030010831026826120000031FDF2501FFDF8F4B0100DF0001FFDF0106000000001501DF02060000000010010531026826121FDF2501FFDF8F4B0100DF0001FFDF0106000000001501DF02060000000025010531026826001FDF2501FFDF8F4B0100DF0001FFDF0106000000002001DF0206000000001501DF8F4E20FFC31DDF3000DF3100DF3200DF3300DF3400DF3500DF3600DF3700DF38005A00");
         tagData.tagDataLen = 298;
 
         ui_ShowtxvRtn("AID Set Tag Data  ...");
@@ -9765,6 +9867,34 @@ public class MainActivity extends AppCompatActivity {
         return intRtn;
     }
 
+    /**
+     * EMV-02: a kernel config from assets with this terminal's own serial in 9F1E (the files carry
+     * the Castles sample's "12345678"). Falls back to the file as shipped if anything goes wrong.
+     */
+    private InputStream openKernelConfig(String fileName) throws java.io.IOException {
+        byte[] raw;
+        try (InputStream in = getApplicationContext().getAssets().open(fileName)) {
+            java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
+            byte[] chunk = new byte[8192];
+            int n;
+            while ((n = in.read(chunk)) > 0) buf.write(chunk, 0, n);
+            raw = buf.toByteArray();
+        }
+        try {
+            String serial = castech.emvtxn.atm.host.AtmTerminalProfile.ifdSerial(getHardwareSerialNumber());
+            castech.emvtxn.atm.host.EmvTagEnhancer.setIfdSerialNumber(serial);
+            String xml = new String(raw, java.nio.charset.StandardCharsets.US_ASCII);
+            String out = fileName.startsWith("emvcl")
+                    ? castech.emvtxn.atm.host.AtmTerminalProfile.withContactlessIfdSerial(xml, serial)
+                    : castech.emvtxn.atm.host.AtmTerminalProfile.withContactIfdSerial(xml, serial);
+            Log.d(TAG, "EMV-02: " + fileName + " 9F1E set from the hardware serial");
+            return new java.io.ByteArrayInputStream(out.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        } catch (RuntimeException e) {
+            Log.w(TAG, "EMV-02: " + fileName + " loaded as shipped (" + e.getMessage() + ")");
+            return new java.io.ByteArrayInputStream(raw);
+        }
+    }
+
     public int SetConfiguration(String fileName, boolean isUpdateFile) {
         int intRtn;
         String str;
@@ -9773,7 +9903,7 @@ public class MainActivity extends AppCompatActivity {
         if (isUpdateFile == true) {
             xmlStream = null;
             try {
-                xmlStream = getApplicationContext().getAssets().open(fileName);
+                xmlStream = openKernelConfig(fileName);
             } catch (Exception e) {
                 e.printStackTrace();
             }

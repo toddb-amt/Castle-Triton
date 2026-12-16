@@ -60,6 +60,8 @@ public final class CasHubParams {
                                 if (a.reportingChanged) {
                                     GlobalPara.mainActivity.onReportingParamsChanged();
                                 }
+                                // HOST-16: a changed host / terminal ID / processor takes effect now
+                                GlobalPara.mainActivity.onHostParamsMaybeChanged();
                             }
                         }
                     } catch (Throwable t) {

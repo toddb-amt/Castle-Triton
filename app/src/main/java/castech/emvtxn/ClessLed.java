@@ -226,6 +226,8 @@ public class ClessLed
 		if(uiType == UI_TYPE_EUROPE)
 		{
 			isEurLedIdle = false;
+			// 6.2.30: no idle thread when the idle pattern was never started (was an NPE per transaction)
+			if (threadLEDIdle == null) return;
         	threadLEDIdle.interrupt();
 
 			try
