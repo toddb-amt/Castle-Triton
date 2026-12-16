@@ -30,9 +30,9 @@ public class EmvTagEnhancer {
     private static final String CURRENCY_CODE = "0840";      // USD
     private static final String COUNTRY_CODE = "0840";       // US
     private static final String TERMINAL_CAPABILITIES = "E040C8";  // Matches GH001038
-    private static final String TERMINAL_TYPE = "22";        // Attended, online only
-    private static final String ADDITIONAL_CAPABILITIES = "7000F0F001";  // Matches GH001038
-    private static final String IFD_SERIAL_NUMBER = "S1F4PRO1";  // Terminal serial (8 chars)
+    private static final String TERMINAL_TYPE = AtmTerminalProfile.TERMINAL_TYPE;  // EMV-02: FI unattended, online only (ATM)
+    private static final String ADDITIONAL_CAPABILITIES = AtmTerminalProfile.ADDITIONAL_CAPABILITIES;  // EMV-02: cash + inquiry
+    private static volatile String ifdSerialNumber = AtmTerminalProfile.UNKNOWN_SERIAL;  // EMV-02: set from the hardware serial at start-up
 
     // ATM MODE: CVM Results override
     // With Online PIN approach (9F33=E040C8), kernel collects PIN via software encryption
@@ -241,11 +241,11 @@ public class EmvTagEnhancer {
             Log.d(TAG, "Added 9F41 (Seq Counter) = " + seqHex);
         }
 
-        // 9F1E - IFD Serial Number
-        if (!tagMap.containsKey("9F1E")) {
-            String serialHex = asciiToHex(padRight(IFD_SERIAL_NUMBER, 8));
+        // 9F1E - IFD Serial Number (EMV-02: also replace a kernel default such as zeros or "12345678")
+        if (!tagMap.containsKey("9F1E") || AtmTerminalProfile.isPlaceholderIfdHex(tagMap.get("9F1E"))) {
+            String serialHex = asciiToHex(padRight(ifdSerialNumber, 8));
             tagMap.put("9F1E", serialHex);
-            Log.d(TAG, "Added 9F1E (IFD Serial) = " + IFD_SERIAL_NUMBER);
+            Log.d(TAG, "Added 9F1E (IFD Serial) = " + ifdSerialNumber);
         }
 
         // Step 4: Rebuild EMV data in the exact order of GH001038
@@ -438,6 +438,11 @@ public class EmvTagEnhancer {
             sequenceCounter = 1;
         }
         return seq;
+    }
+
+    /** EMV-02: the 8-character 9F1E used when a kernel leaves it out (see AtmTerminalProfile.ifdSerial). */
+    public static void setIfdSerialNumber(String ifdSerial) {
+        if (ifdSerial != null && ifdSerial.length() == 8) ifdSerialNumber = ifdSerial;
     }
 
     /**

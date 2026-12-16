@@ -854,7 +854,7 @@ public class Fragment_page_transaction extends Fragment
 		}
 		if (!idle) {
 			android.util.Log.w("Fragment_Txn", "cancelTransaction: transaction still completing — staying on page");
-			if (txvStatus != null) txvStatus.setText("Please wait — finishing transaction...");
+			if (txvStatus != null) txvStatus.setText("Please wait. Finishing transaction...");
 			return;
 		}
 

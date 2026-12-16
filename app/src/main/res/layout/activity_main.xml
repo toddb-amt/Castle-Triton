@@ -101,6 +101,27 @@
     </androidx.viewpager.widget.ViewPager>
 
     <!--
+        UI-01 (6.2.30): short messages ("Printer test successful", "Invalid PIN", ...) show here,
+        at the top under the title bar, instead of Android toasts, which sit at the bottom over
+        Exit Admin and other buttons. Shown and hidden by MainActivity.showNotice(); tap to dismiss.
+    -->
+    <TextView
+        android:id="@+id/txvNotice"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top"
+        android:layout_marginTop="?attr/actionBarSize"
+        android:layout_marginStart="12dp"
+        android:layout_marginEnd="12dp"
+        android:background="#E6323232"
+        android:textColor="#FFFFFF"
+        android:textSize="16sp"
+        android:gravity="center"
+        android:padding="12dp"
+        android:elevation="10dp"
+        android:visibility="gone" />
+
+    <!--
         Persistent service banner, pinned to the bottom and drawn above the
         ViewPager so it stays visible on every screen. Currently used for the
         out-of-paper notice (receipt shown on screen instead). Hidden by default;

@@ -227,9 +227,9 @@
     </AppList>
     <TerminalConfig>
       <Item name="TERMINAL CAPABILITIES" tag="9F33" attribute="hex">E0F1C8</Item>
-      <Item name="ADDITIONAL TERMINAL CAPABILITIES" tag="9F40" attribute="hex">7000F0F001</Item>
+      <Item name="ADDITIONAL TERMINAL CAPABILITIES" tag="9F40" attribute="hex">8800F0F001</Item>
       <Item name="INTERFACE DEVICE (IFD) SERIAL NUMBER" tag="9F1E" attribute="asc">12345678</Item>
-      <Item name="TERMINAL TYPE" tag="9F35" attribute="hex">22</Item>
+      <Item name="TERMINAL TYPE" tag="9F35" attribute="hex">14</Item>
       <Item name="TRANSACTION CURRENCY CODE" tag="5F2A" attribute="hex">0840</Item>
       <Item name="TERMINAL COUNTRY CODE" tag="9F1A" attribute="hex">0840</Item>
       <Item name="Default TDOL" tag="DFC0" attribute="hex">9F02065F2A029A039C0195059F3704</Item>
@@ -407,9 +407,9 @@
     </AppList>
     <TerminalConfig>
       <Item name="TERMINAL CAPABILITIES" tag="9F33" attribute="hex">E0F1C8</Item>
-      <Item name="ADDITIONAL TERMINAL CAPABILITIES" tag="9F40" attribute="hex">7000F0F001</Item>
+      <Item name="ADDITIONAL TERMINAL CAPABILITIES" tag="9F40" attribute="hex">8800F0F001</Item>
       <Item name="INTERFACE DEVICE (IFD) SERIAL NUMBER" tag="9F1E" attribute="asc">12345678</Item>
-      <Item name="TERMINAL TYPE" tag="9F35" attribute="hex">22</Item>
+      <Item name="TERMINAL TYPE" tag="9F35" attribute="hex">14</Item>
       <Item name="TRANSACTION CURRENCY CODE" tag="5F2A" attribute="hex">0840</Item>
       <Item name="TERMINAL COUNTRY CODE" tag="9F1A" attribute="hex">0840</Item>
       <Item name="Default TDOL" tag="DFC0" attribute="hex">9F02065F2A029A039C0195059F3704</Item>
